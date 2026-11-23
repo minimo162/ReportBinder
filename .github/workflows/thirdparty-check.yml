@@ -15,11 +15,7 @@ on:
     branches:
       - main
   workflow_dispatch:
-  # 手動だけにすると、重いスイートを自動で走らせる経路が一つも無くなる
-  # (release.yml も workflow_dispatch のみ)。壊れたことに気づくのがリリース直前に
-  # なるため、週1で回す。日曜18:00 UTC = 月曜03:00 JST。
-  schedule:
-    - cron: '0 18 * * 0'
+  # 定期実行は 2026-11-23 に停止（本人の指示）。重いスイートは手動実行と release 前検証で回す。
 
 concurrency:
   group: reportbinder-ci-${{ github.workflow }}-${{ github.ref }}
