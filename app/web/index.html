@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ReportBinder</title>
-  <link rel="stylesheet" href="style.css?v=20261030_v132">
+  <link rel="stylesheet" href="style.css?v=20261030_v133">
 </head>
 <body class="app-initializing">
   <a class="skip-link" href="#main-content">本文へ移動</a>
   <section id="app-loading-screen" class="app-loading-screen" role="status" aria-live="polite" aria-labelledby="app-loading-title">
     <div class="app-loading-card">
-      <span class="app-loading-mark" aria-hidden="true"></span>
+      <span class="app-loading-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><use href="#i-brand"/></svg></span>
       <strong id="app-loading-title">ReportBinderを準備しています</strong>
       <p id="app-loading-message">原稿やページの状態を読み込んでいます。</p>
       <span class="app-loading-spinner" aria-hidden="true"></span>
@@ -18,6 +18,7 @@
     </div>
   </section>
   <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 32 32"><path d="M10.5 3H25a3 3 0 0 1 3 3v17.5a3 3 0 0 1-3 3h-.5V8.5a3 3 0 0 0-3-3h-11Z" fill="currentColor" opacity=".45"/><rect x="4" y="7" width="19" height="22" rx="3" fill="currentColor"/><path d="M9 7v22" stroke="var(--brand-knockout,#fff)" stroke-width="1.6"/><rect x="12" y="12" width="8" height="4.5" rx="1" fill="var(--brand-knockout,#fff)"/></symbol>
     <symbol id="i-home" viewBox="0 0 16 16"><path d="M2.5 7 8 2.5 13.5 7v6.5h-4V9h-3v4.5h-4Z"/></symbol>
     <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.75 4.25h5l1.25 1.5h6.25v7.5H1.75Z"/><path d="M1.75 5.75v-3h4.5l1.25 1.5"/></symbol>
     <symbol id="i-grid" viewBox="0 0 16 16"><rect x="2" y="2" width="4.5" height="4.5" rx=".5"/><rect x="9.5" y="2" width="4.5" height="4.5" rx=".5"/><rect x="2" y="9.5" width="4.5" height="4.5" rx=".5"/><rect x="9.5" y="9.5" width="4.5" height="4.5" rx=".5"/></symbol>
@@ -45,7 +46,7 @@
 
   <div class="app-layout" aria-hidden="true" inert>
     <aside class="sidebar" aria-label="メインメニュー">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>ReportBinder</strong></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><use href="#i-brand"/></svg></span><strong>ReportBinder</strong></div>
       <nav class="nav-menu">
         <button class="nav-item" type="button" data-view-nav="dashboard"><svg class="icon"><use href="#i-home"/></svg><span>ホーム</span></button>
         <span class="nav-group-label">PDFを作る</span>
@@ -117,7 +118,7 @@
             <strong>複数の原稿を、必要な順番で1つのPDFにまとめます。</strong>
             <span>まず、Excel・Word・PowerPoint・PDFが入ったフォルダーを選んでください。</span>
           </section>
-          <div class="page-head"><div><h2>原稿を登録・PDF化</h2><p>まとめる原稿を登録し、ページの順番を整えるためのPDFを作ります。</p></div><div class="toolbar"><button id="scan-btn" class="btn secondary" type="button"><svg class="icon"><use href="#i-refresh"/></svg>更新確認</button><button id="render-all-btn" class="btn ghost" type="button">変換PDFをすべて作り直す</button></div></div>
+          <div class="page-head"><div><span class="eyebrow page-step">手順 1／3</span><h2>原稿を登録・PDF化</h2><p>まとめる原稿を登録し、ページの順番を整えるためのPDFを作ります。</p></div><div class="toolbar"><button id="scan-btn" class="btn secondary" type="button"><svg class="icon"><use href="#i-refresh"/></svg>更新確認</button><button id="render-all-btn" class="btn ghost" type="button">変換PDFをすべて作り直す</button></div></div>
           <section class="source-folder-bar" aria-label="現在の原稿フォルダー"><div><span>原稿フォルダー</span><strong id="source-folder-path">—</strong></div><button id="change-source-folder-btn" class="btn secondary" type="button">変更</button></section>
           <details class="secondary-disclosure source-folder-options"><summary><span>フォルダーの指定と、うまくPDFにならないときの確認</span></summary><div class="secondary-disclosure-body"><div class="source-folder-direct"><label for="submissionDir">フォルダーの場所</label><input id="submissionDir" type="text" autocomplete="off" spellcheck="false" placeholder="例: C:\共有\提出"><button id="use-submission-path-btn" class="btn secondary" type="button">入力した場所を使う</button></div><details class="storage-details"><summary>保存先の詳しい説明</summary><div class="path-row static"><div><span class="field-label">作成したPDFの保存先</span><p>このPCの利用者専用フォルダーへ自動保存します。</p></div><span id="outputDir" class="path-value"></span></div><div class="path-row static"><div><span class="field-label">作業内容の保存先</span><p>ページの順番や更新履歴を、このPCの利用者専用フォルダーへ保存します。</p></div><span id="dataDir" class="path-value"></span></div></details><div class="disclosure-actions source-diagnostics-action"><p>OfficeとPDF処理の利用可否を確認できます。</p><button id="run-diagnostics-btn" class="btn secondary" type="button">動作環境を診断</button></div><div id="diagnostics-result" class="diagnostics-result"><div class="empty-state">まだ診断していません。ReportBinderをはじめて使うときや、PCの更新後、変換に失敗したときに実行してください。</div></div></div></details>
           <section id="source-next-action" class="workflow-next hidden"><div><strong>変換PDFは最新です</strong><span>次に、使うページと順番を確認します。</span></div><button id="source-next-pages" class="btn primary" type="button">ページ構成へ</button></section>
@@ -134,7 +135,7 @@
         </section>
 
         <section data-view-panel="pages" class="view-panel">
-          <div class="page-head"><div><h2>ページ構成</h2><p>ページを選び、提出用PDFのどこに入れるかを決めます。</p></div><div class="page-head-actions"><div class="sort-control"><span>半角数字シートの並び：<strong id="sort-state-label">半角数字順</strong></span><button id="sort-by-sheet-btn" class="btn secondary" type="button">半角数字順に並べ直す</button></div></div></div>
+          <div class="page-head"><div><span class="eyebrow page-step">手順 2／3</span><h2>ページ構成</h2><p>ページを選び、提出用PDFのどこに入れるかを決めます。</p></div><div class="page-head-actions"><div class="sort-control"><span>半角数字シートの並び：<strong id="sort-state-label">半角数字順</strong></span><button id="sort-by-sheet-btn" class="btn secondary" type="button">半角数字順に並べ直す</button></div></div></div>
           <section id="pages-next-action" class="workflow-next hidden"><div><strong>ページの振り分けが終わりました</strong><span>次に、1つのPDFにまとめます。</span></div><button id="pages-next-final" class="btn primary" type="button">提出用PDFへ</button></section>
           <div class="assignment-guide" role="group" aria-label="ページ振り分けの流れ"><span class="assignment-guide-label">まず行うこと</span><strong>1. カードをクリックで選ぶ</strong><span class="assignment-guide-arrow" aria-hidden="true">→</span><strong>2. 移動先を押す／カードをドラッグ</strong><small>Ctrl/Cmdクリックで追加・解除、Shiftクリックで範囲選択。マウス・ペンはカードの編集部以外を直接ドラッグできます。ダブルクリックまたはEnterでプレビュー、タッチは縦スクロールを優先します。「全体」では置き場所を見比べられます。</small></div>
           <details class="page-tools-details"><summary>表示・履歴</summary><div class="page-tools-panel"><div class="page-tools-group"><span class="page-tools-label">表示</span><div class="segmented page-view-switch" role="group" aria-label="ページ表示"><button id="page-view-thumbnail-btn" class="active" type="button" aria-pressed="true"><svg class="icon"><use href="#i-grid"/></svg>サムネイル</button><button id="page-view-detail-btn" type="button" aria-pressed="false"><svg class="icon"><use href="#i-list"/></svg>詳細</button><button id="page-view-spread-btn" type="button" aria-pressed="false" title="提出用PDFの見開き（左｜右）で見ます。見るだけで、並べ替えはできません"><svg class="icon"><use href="#i-spread"/></svg>見開き</button><button id="page-view-pdf-btn" type="button" aria-pressed="false" title="提出用PDFと同じ並びで1ページずつ見ます。ページ番号・余白などの仕上げは反映しません。見るだけです"><svg class="icon"><use href="#i-pdf-pages"/></svg>PDFイメージ</button></div><label id="page-thumbnail-size-control" class="page-thumbnail-size">大きさ<input id="page-thumbnail-size" type="range" min="150" max="260" step="10" value="190" aria-label="サムネイルの表示サイズ"><output id="page-thumbnail-size-label" for="page-thumbnail-size">標準</output></label></div><div class="page-tools-group"><span class="page-tools-label">まとめ・履歴</span><div class="numeric-sheet-tool" role="group" aria-label="半角数字シートをまとめる"><span>半角数字シートをまとめる</span><select id="numeric-sheet-target" aria-label="半角数字シートのまとめ先"></select><button id="collect-numeric-sheets-btn" class="btn secondary" type="button">指定先へまとめる</button><small>指定した出力先へ、表示中のExcelシート名が半角数字だけのページを数字順で集めます。その他のExcelシートは未振り分けへ戻り、Excel以外の原稿は現在の配置を保ちます。</small></div><div class="page-history-actions" role="group" aria-label="ページ構成の操作履歴"><button id="page-layout-revisions-btn" class="btn ghost" type="button">保存履歴</button></div></div><div class="page-keyboard-hint" role="group" aria-label="キーボード操作"><span>キーボード操作</span><kbd>矢印</kbd>カード移動 <kbd>Space</kbd>選択 <kbd>Enter</kbd>プレビュー <kbd>F2</kbd>設定 <kbd>Ctrl/Cmdクリック</kbd>追加・解除 <kbd>Shiftクリック</kbd>範囲選択 <kbd>Ctrl+A</kbd>表示分を選択 <kbd>Alt+矢印</kbd>並べ替え <kbd>Alt+左右</kbd>置き場所を移動 <kbd>M</kbd>位置を指定して移動 <span class="page-keyboard-hint-spread">見開き: <kbd>←→</kbd>ページ <kbd>↑↓</kbd>見開き <kbd>Enter</kbd>プレビュー（並べ替えはサムネイル・詳細で）</span> <span class="page-keyboard-hint-pdf">PDFイメージ: <kbd>↑↓</kbd>前後の紙 <kbd>Enter</kbd>そのページをプレビュー <kbd>M</kbd>位置を指定して移動（並べ替えはサムネイル・詳細で）</span></div></div></details>
@@ -142,7 +143,7 @@
         </section>
 
         <section data-view-panel="final" class="view-panel">
-          <div class="page-head"><div><h2>提出用PDFを作る</h2><p>内容を確認して、提出用のPDFとして保存します。</p></div><div class="page-head-actions"><button id="publish-all-btn" class="btn secondary hidden" type="button" disabled>提出用PDFをまとめて共有用フォルダーにコピー</button><button id="build-all-btn" class="btn primary" type="button">提出用PDFをまとめて出力</button></div></div>
+          <div class="page-head"><div><span class="eyebrow page-step">手順 3／3</span><h2>提出用PDFを作る</h2><p>内容を確認して、提出用のPDFとして保存します。</p></div><div class="page-head-actions"><button id="publish-all-btn" class="btn secondary hidden" type="button" disabled>提出用PDFをまとめて共有用フォルダーにコピー</button><button id="build-all-btn" class="btn primary" type="button">提出用PDFをまとめて出力</button></div></div>
           <details class="secondary-disclosure final-settings-disclosure">
             <summary><span>出力ファイル名</span><small>必要な場合だけ変更</small></summary>
           <section class="card final-finish-card">
@@ -280,6 +281,6 @@
   <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
     <div class="modal-card preview-dialog"><div class="modal-head"><div><h2 id="preview-title">PDF確認</h2><p id="preview-subtitle"></p></div><div class="toolbar"><a id="preview-open-new" class="btn secondary" target="_blank" rel="noopener"><svg class="icon"><use href="#i-external"/></svg>別タブで開く</a><button id="preview-close" class="btn ghost" type="button">閉じる</button></div></div><div id="preview-page-tools" class="preview-page-tools hidden"><div class="preview-page-nav" role="group" aria-label="ページを順番に確認"><button id="preview-prev-page" class="btn ghost compact" type="button">前のページ</button><strong id="preview-page-position" aria-live="polite"></strong><button id="preview-next-page" class="btn ghost compact" type="button">次のページ</button></div><div class="preview-page-assign" role="group" aria-label="表示中ページの移動先"><span>このページを</span><span id="preview-target-buttons"></span><button id="preview-move-none" class="btn secondary compact" type="button">未振り分けへ</button><button id="preview-move-position" class="btn ghost compact" type="button">位置を指定…</button></div></div><iframe id="pdf-frame" title="PDFプレビュー" class="pdf-frame"></iframe></div>
   </div>
-  <script src="app.js?v=20261030_v226"></script>
+  <script src="app.js?v=20261030_v227"></script>
 </body>
 </html>
