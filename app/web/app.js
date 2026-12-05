@@ -1532,11 +1532,12 @@ function renderSummary() {
   const cards=[
     {label:'登録済み原稿',value:workbooks.length,unit:'件'},
     {label:'変換PDFは最新',value:workbooks.length-needsPdf,unit:'件'},
-    {label:'変換PDF作成が必要',value:needsPdf,unit:'件'},
+    {label:'変換PDF作成が必要',value:needsPdf,unit:'件',cls:needsPdf?'attention':''},
     {label:'総ページ数',value:pages.length,unit:'ページ'}
   ];
-  const scopeLabel=activePackRecord()?presetLabel():'今回まとめる一式の作成前';
-  summaryEl.innerHTML=cards.map(c=>`<article class="stat-card"><div class="stat-label">${escapeHtml(c.label)}</div><div class="stat-value">${c.value}<span class="stat-unit">${escapeHtml(c.unit)}</span></div><div class="stat-sub">${escapeHtml(scopeLabel)}</div></article>`).join('');
+  // 一式の名前は上部の名札と「最近の状況」に出ている。4つの数字それぞれに同じ名前を
+  // 繰り返すと数字が埋もれるので、ここでは数字と、対応が要るかどうかだけを出す。
+  summaryEl.innerHTML=cards.map(c=>`<article class="stat-card ${c.cls||''}"><div class="stat-label">${escapeHtml(c.label)}</div><div class="stat-value">${c.value}<span class="stat-unit">${escapeHtml(c.unit)}</span></div></article>`).join('');
 }
 
 

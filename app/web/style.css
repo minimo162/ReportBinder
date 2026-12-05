@@ -972,3 +972,315 @@ main.shell.pages-shell .focused-board.thumbnail-board .page-thumb-card{grid-temp
 /* 操作バーはデスクトップで1行のまま横スクロールする設計。「変更分のみ」を1〜2文字ずつ折り返して潰さない。
    選択件数の案内文は長いので折り返しを許す（1行に固定すると隣のボタンに隠れる）。 */
 .page-command-bar .check-inline{white-space:nowrap}
+
+/* ==== 2026-12 デザインシステム層「綴じる机」 =================================
+   方針: 紺の表紙（ナビ）・机（背景）・白い紙（作業面）の3つの面だけで奥行きを作る。
+   - 枠で囲むのは「紙」として独立している面だけ。補助情報は罫線と余白で区切る。
+   - アクセントの藍は「次に押すもの」と「いま居る場所」にだけ使う。
+   - 状態は色に加えて形（✓／!／◆）と文言で示す。
+   この層より上の規則は構造と個別修正、ここは面・色・文字・強弱の定義。
+   selfcheck.py が末尾の宣言を読むセレクター（.page-command-bar:not(.has-selection)
+   .page-destination-actions / .sidebar,.workspace-top,.step-bar /
+   .progress-panel.global-progress / .diff-state-message）はここで再宣言しない。 */
+:root{
+  /* 面 */
+  --bg:#f4f3ef; --surface:#fff; --surface-subtle:#f8f7f4; --surface-sunken:#eeede8;
+  --cover:#17233a; --cover-text:#d3dae8; --cover-muted:#9aa7bf; --cover-line:rgba(255,255,255,.14);
+  /* 罫線: --border は区切り、--border-strong はボタンの輪郭、--control-border は入力欄(3:1以上) */
+  --border:#dddbd3; --border-strong:#b9b6ad; --control-border:#8d8a82;
+  /* 文字 */
+  --text:#1c1f26; --text-secondary:#555962; --text-tertiary:#5f636b;
+  /* 藍（操作と現在地） */
+  --accent:#23508f; --accent-hover:#1c4279; --accent-active:#163663; --accent-subtle:#e9eff8; --accent-border:#b3c6e2;
+  /* 状態 */
+  --success:#1f7446;
+  --attention:#8a4b00; --attention-subtle:#fbf3e2; --attention-border:#e2c88d;
+  --danger:#b3261e; --danger-subtle:#fcefed; --danger-border:#e6b1ab;
+  /* 形: 紙は角を立てる。丸みは小さく3段階だけ */
+  --r-sm:3px; --r-md:5px; --r-lg:6px; --r-xl:10px;
+  --shadow-sheet:0 1px 0 rgba(28,31,38,.03),0 1px 3px rgba(28,31,38,.06);
+  --shadow-pop:0 6px 20px rgba(23,35,58,.14),0 0 0 1px rgba(23,35,58,.08);
+  --shadow-modal:0 24px 64px rgba(23,35,58,.26),0 0 0 1px rgba(23,35,58,.08);
+  --hover-wash:color-mix(in srgb,var(--text) 7%,transparent);
+}
+html,body{background:var(--bg)}
+::selection{background:color-mix(in srgb,var(--accent) 22%,transparent)}
+
+/* ---- 表紙（サイドバー）: 見出しタブ付きのバインダー ---- */
+.sidebar{padding:18px 0 20px 14px;border-right:0;background:var(--cover);color:var(--cover-text)}
+.brand{gap:11px;height:36px;margin:0 14px 22px 0;padding:0 6px;color:#fff;font-size:16px;letter-spacing:.01em}
+.brand-mark{width:26px;height:26px;display:grid;place-items:center;flex:none;border-radius:0;background:none;color:#fff;--brand-knockout:var(--cover)}
+.brand-mark svg,.app-loading-mark svg{display:block;width:100%;height:100%}
+.nav-menu{gap:3px}
+.nav-item{padding:0 14px 0 12px;border-radius:var(--r-md) 0 0 var(--r-md);color:var(--cover-text);transition:background .12s,color .12s}
+.nav-item:hover{background:rgba(255,255,255,.08);color:#fff}
+/* いま開いている画面は、机と同じ色のタブとして右端まで伸ばし、作業面につなげる。 */
+.nav-item.active{background:var(--bg);color:var(--text);font-weight:600}
+.nav-item.active .icon{color:var(--accent)}
+.nav-item:focus-visible{outline-color:#a9c6f5;outline-offset:-2px}
+.nav-group-label{padding:10px 12px 4px;color:var(--cover-muted);letter-spacing:.06em}
+.nav-group-secondary{margin:16px 14px 0 0;border-top-color:var(--cover-line)}
+/* 件数は要対応の数。札にすると「ページ構成」が2行に折れるので、色と太さだけで示す。 */
+.nav-item{gap:9px;padding-right:10px}
+.nav-item>span:nth-child(2){white-space:nowrap}
+.nav-count{color:#f4c877;font-weight:600}
+.nav-item.active .nav-count{color:var(--attention)}
+.nav-dot{background:#f2bb52;color:#3a2500}
+.nav-item.nav-locked,.nav-item:disabled{opacity:1;color:var(--cover-muted)}
+.nav-item.nav-locked:hover{background:transparent;color:var(--cover-muted)}
+
+/* ---- 上部: 一式の名札と進み具合。本文と同じ左端にそろえる ---- */
+.workspace-top{background:var(--bg);border-bottom-color:var(--border)}
+@supports not (backdrop-filter:blur(1px)){.workspace-top{background:var(--bg)}}
+/* 名札は空いている幅まで名前を見せ、足りないときは名札だけが縮む（状態表示とメニューは縮めない）。 */
+.pack-switcher{flex:0 1 auto;min-width:0}
+.pack-switcher-label{flex:none}
+.pack-select-wrap{flex:0 1 auto;min-width:0}
+.pack-select-button{width:100%;max-width:520px;border-color:var(--border-strong);box-shadow:var(--shadow-sheet)}
+.global-status,.language-wrap{flex:none}
+.global-status{min-height:34px;padding:0 14px;border:1px solid var(--border);border-radius:999px;background:var(--surface);white-space:nowrap}
+.global-status:hover{border-color:var(--border-strong);background:var(--surface)}
+.global-status.attention{border-color:var(--attention-border);background:var(--attention-subtle)}
+.global-status.danger{border-color:var(--danger-border);background:var(--danger-subtle)}
+.global-status-label{color:inherit;opacity:.82}
+.language-select:hover,.btn.ghost:hover,.icon-btn:hover{background:var(--hover-wash)}
+.step-bar{justify-content:flex-start;gap:0;padding:0 32px;background:var(--bg);border-bottom-color:var(--border)}
+.step-item{position:relative;gap:8px;padding:0 6px;border-radius:0;color:var(--text-secondary)}
+.step-item:first-child{padding-left:0}
+.step-item.current::after,.step-item[aria-current="step"]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:3px;background:var(--accent)}
+.step-line{width:28px;margin:0 8px;background:var(--border-strong)}
+.step-state{background:var(--surface);border-color:var(--border-strong);color:var(--text-secondary);font-weight:600;line-height:1}
+.step-state.complete{border-color:var(--accent-border);background:var(--accent-subtle);color:var(--accent)}
+.step-state.attention{border-color:var(--attention);background:var(--attention-subtle);color:var(--attention)}
+.step-state.current{border-color:var(--accent);background:var(--accent);color:#fff}
+/* 狭い幅では数字だけになり、いまどの手順かが読めなかった。現在の手順だけ名前を残す。 */
+@media(max-width:1050px){.step-item.current>span:last-child,.step-item[aria-current="step"]>span:last-child{display:inline}}
+
+/* ---- 文字: 14 / 15 / 16 / 17 / 20 / 28 の6段 ---- */
+.page-head{margin-bottom:28px}
+.page-head h2{font-size:28px;line-height:1.3;font-weight:700;letter-spacing:0;font-feature-settings:"palt";overflow-wrap:anywhere}
+.page-head p{max-width:64ch;margin-top:8px;font-size:15px;line-height:1.7}
+.page-head.dashboard-purpose h2{font-size:30px}
+.eyebrow{letter-spacing:.02em}
+.page-step{display:flex;align-items:center;gap:8px;margin-bottom:8px;color:var(--accent);font-size:14px;font-weight:600;letter-spacing:.08em}
+.page-step::before{content:"";width:18px;height:2px;background:currentColor}
+h3{font-weight:600;font-feature-settings:"palt"}
+.stat-value,.large-number,.summary-value{font-feature-settings:"tnum"}
+
+/* ---- 紙（カード）: 机の上に置かれた1枚。入れ子の枠は作らない ---- */
+.card{border-color:var(--border);box-shadow:var(--shadow-sheet)}
+.card+.card{margin-top:var(--s-5)}
+
+/* ---- ボタン・入力 ---- */
+.btn{border-radius:var(--r-md);transition:background .12s,border-color .12s,color .12s}
+.btn:active:not(:disabled){translate:0 1px}
+.btn.primary{font-weight:600;box-shadow:0 1px 0 rgba(23,35,58,.18)}
+.btn.secondary{border-color:var(--border-strong)}
+.btn.secondary:hover{border-color:var(--control-border);background:var(--surface-subtle)}
+button:disabled,.btn:disabled,.btn.primary:disabled,.btn.secondary:disabled,.btn.danger:disabled{border-color:var(--border);color:#696d73;box-shadow:none;translate:none}
+input:not([type=checkbox]):not([type=range]),select,textarea{border-color:var(--control-border);border-radius:var(--r-md)}
+textarea{padding:8px 10px;border:1px solid var(--control-border);background:var(--surface);color:var(--text)}
+.search-field,.page-search input,.page-thumb-editor input,.page-thumb-editor select{border-color:var(--control-border)}
+.segmented,.page-history-actions{border-color:var(--border-strong)}
+.segmented button.active{background:var(--accent);color:#fff}
+
+/* ---- 状態札: 色に加えて形でも区別する（要対応=丸、エラー=ひし形） ---- */
+.badge{border-radius:var(--r-sm)}
+.badge.attention,.badge.warn,.badge.danger{font-weight:600}
+.badge.danger::before{width:7px;height:7px;border-radius:1px;transform:rotate(45deg)}
+.source-type-badge{border-radius:var(--r-sm)}
+
+/* ---- 表 ---- */
+.data-table th,.page-table th{background:var(--surface-subtle);font-weight:600}
+.data-table tbody tr:hover,.page-table tbody tr:hover{background:var(--surface-subtle)}
+
+/* ---- 開閉する補助情報: 箱ではなく罫線の行にする ---- */
+.secondary-disclosure:not(.source-folder-options){border:0;border-block:1px solid var(--border);border-radius:0;background:transparent}
+.secondary-disclosure:not(.source-folder-options)+.secondary-disclosure{margin-top:0;border-top:0}
+.secondary-disclosure:not(.source-folder-options)>summary{padding:9px 6px}
+.secondary-disclosure:not(.source-folder-options)>summary:hover{background:var(--hover-wash)}
+.secondary-disclosure:not(.source-folder-options)[open]>summary{border-bottom:0}
+.secondary-disclosure:not(.source-folder-options)>.card{margin:4px 0 20px;padding:var(--s-5);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:var(--shadow-sheet)}
+.secondary-disclosure:not(.source-folder-options)>.secondary-disclosure-body{padding:4px 6px 18px}
+.final-settings-disclosure{margin:0 0 20px}
+/* 開閉の印は文字「⌄」ではなく同じ太さの山形でそろえる。 */
+.secondary-disclosure>summary::after,.preflight-complete>summary::after{content:"";flex:none;width:8px;height:8px;border:solid currentColor;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg);transition:transform .15s}
+.secondary-disclosure>summary::after{margin-right:6px}
+.preflight-complete>summary::after{margin-left:10px}
+.secondary-disclosure[open]>summary::after,.preflight-complete[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
+.page-tools-details>summary,.storage-details>summary{display:flex;align-items:center;gap:10px;list-style:none}
+.page-tools-details>summary::-webkit-details-marker,.storage-details>summary::-webkit-details-marker{display:none}
+.page-tools-details>summary::before,.storage-details>summary::before{content:"";flex:none;width:7px;height:7px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .15s}
+.page-tools-details[open]>summary::before,.storage-details[open]>summary::before{transform:translateY(-2px) rotate(45deg)}
+.page-tools-details{border:0;border-block:1px solid var(--border);border-radius:0;background:transparent}
+.page-tools-details>summary{padding:9px 6px}
+.page-tools-details>summary:hover{background:var(--hover-wash)}
+.page-tools-details[open]>summary{border-bottom:0}
+.page-tools-panel{margin-bottom:14px;padding:16px;border:1px solid var(--border);border-radius:var(--r-lg);background:var(--surface)}
+
+/* ---- 空の状態: 文だけでなく「まだ紙が無い」絵を添える ---- */
+.empty-state,.page-board-empty{gap:10px;align-content:center}
+.empty-state::before,.page-board-empty::before{content:"";width:40px;height:40px;background:var(--border-strong);-webkit-mask:var(--empty-sheets) center/contain no-repeat;mask:var(--empty-sheets) center/contain no-repeat}
+:root{--empty-sheets:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M12 9h14l6 6v18H12z'/%3E%3Cpath d='M26 9v6h6'/%3E%3Cpath d='M8 13v24h18' stroke-dasharray='3 4'/%3E%3C/svg%3E")}
+
+/* ---- ホーム ---- */
+/* 流れの説明は箱に入れず、見出しの直下に1本の線でつなぐ。数字は「押せる現在地」と
+   紛れないよう塗らない。 */
+.onboarding-guide{gap:0;margin:0 0 28px;padding:0;border:0;border-radius:0;background:transparent}
+.onboarding-guide>div{flex:0 1 auto}
+.onboarding-number{border:1.5px solid var(--accent);background:transparent;color:var(--accent)}
+.onboarding-arrow{flex:1 1 24px;max-width:72px;height:1px;margin:0 16px;overflow:hidden;background:var(--border-strong);color:transparent}
+/* 「次にやること」はこの画面でただ1つの主役。表紙と同じ紺で、他の紙から切り離す。 */
+.card.next-action{margin-bottom:28px;padding:28px 32px;border-color:var(--cover);background:var(--cover);box-shadow:none;color:#fff}
+.next-action .eyebrow{color:#a9c1ea;font-weight:600;letter-spacing:.08em}
+.next-action h3{font-size:20px;line-height:1.45;overflow-wrap:anywhere}
+.next-action p{color:var(--cover-text);overflow-wrap:anywhere}
+.next-action>div{min-width:0}
+.next-action .btn.primary{flex:none;min-height:46px;padding-inline:24px;background:#fff;color:var(--cover);font-size:16px;box-shadow:none}
+.next-action .btn.primary:hover{background:#e4ebf7}
+.next-action .btn.primary:focus-visible{outline-color:#fff}
+/* 4つの数字は4枚の箱ではなく、1枚の紙を罫線で4つに割る。 */
+.stats-grid{gap:1px;margin-bottom:28px;overflow:hidden;border:1px solid var(--border);border-radius:var(--r-lg);background:var(--border);box-shadow:var(--shadow-sheet)}
+.stat-card{min-height:0;padding:18px 22px 20px;border:0;border-radius:0}
+.stat-value{margin-top:6px;font-size:30px;font-weight:700}
+.stat-card.attention .stat-value{color:var(--attention)}
+.stat-card.attention .stat-label::after{content:"要対応";margin-left:8px;padding:1px 7px;border:1px solid var(--attention-border);border-radius:var(--r-sm);background:var(--attention-subtle);color:var(--attention);font-size:14px;font-weight:600}
+.pack-progress-list{margin:0 calc(var(--s-5)*-1) calc(var(--s-5)*-1);border:0;border-top:1px solid var(--border);border-radius:0 0 var(--r-lg) var(--r-lg)}
+.pack-progress-row{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) auto;padding:14px var(--s-5)}
+.pack-progress-row.active{background:var(--accent-subtle)}
+.pack-progress-main>div{flex-wrap:wrap;gap:6px 10px}
+.pack-progress-main strong{overflow-wrap:anywhere}
+.pack-target-chip{border-radius:var(--r-sm);background:var(--surface)}
+@media(max-width:850px){.pack-progress-row{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:760px){
+  .onboarding-guide{gap:6px}
+  .onboarding-arrow{flex:none;align-self:flex-start;width:1px;max-width:none;height:14px;margin:0 0 0 15px;transform:none}
+  .card.next-action{align-items:stretch;flex-direction:column;padding:22px 20px}
+  .next-action .btn.primary{width:100%}
+}
+
+/* ---- 原稿を登録・PDF化 ---- */
+/* フォルダーは「いま見ている場所」の表示。箱にせず、見出しの下に1行で置く。 */
+.source-folder-bar{align-items:flex-end;margin:0 0 12px;padding:0 0 14px;border:0;border-bottom:1px solid var(--border);border-radius:0;background:transparent}
+.source-folder-bar>div{position:relative;padding-left:34px}
+.source-folder-bar>div::before{content:"";position:absolute;left:2px;top:4px;width:22px;height:22px;background:var(--text-tertiary);-webkit-mask:var(--icon-folder) center/contain no-repeat;mask:var(--icon-folder) center/contain no-repeat}
+:root{--icon-folder:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M1.75 4.25h5l1.25 1.5h6.25v7.5H1.75Z'/%3E%3Cpath d='M1.75 5.75v-3h4.5l1.25 1.5'/%3E%3C/svg%3E")}
+.source-folder-bar strong{font-size:16px}
+.source-folder-options{margin:0 0 20px}
+.source-folder-options[open]{border-radius:var(--r-lg);box-shadow:var(--shadow-sheet)}
+/* 左は「まだ綴じていない受け皿」、右は「綴じた中身」。同じ白い箱を2つ並べない。 */
+.unregistered-card{background:var(--surface-subtle);box-shadow:none}
+.unregistered-card .data-table th{background:transparent}
+.unregistered-card .data-table tbody tr:hover{background:var(--surface)}
+.registered-card{border-top:3px solid var(--accent)}
+.render-target-hint{max-width:60ch}
+.list-action-bar{background:var(--surface-sunken)}
+.contextual-action-bar.has-selection{background:var(--accent-subtle)}
+.workflow-next{border-left-width:4px;border-left-color:var(--success);border-radius:var(--r-lg);background:var(--surface);box-shadow:var(--shadow-sheet)}
+.workflow-next>div strong{font-size:17px}
+
+/* ---- ページ構成 ---- */
+.assignment-guide{padding:2px 0 2px 16px;border:0;border-left:3px solid var(--accent);border-radius:0;background:transparent}
+.assignment-guide-label{min-height:0;padding:0;border-radius:0;background:transparent;color:var(--accent)!important;letter-spacing:.06em}
+.assignment-guide-arrow{color:var(--text-tertiary)!important}
+/* 操作バーは1行のまま（設計判断）。ただし縮め方に順番を付ける: 検索欄と案内文が先に縮み、
+   押すもの（移動先・元に戻す）は縮めない。選択中は「移動先」が縦書きに潰れ、
+   「PDFイメージを横に表示」が隣に重なっていたので、選択中だけその切り替えを引っ込める。 */
+.page-command-bar .page-search{min-width:150px;flex:1 1 150px}
+.page-command-bar .page-search input{width:100%;min-width:0}
+.page-command-bar .page-selection-count{flex:0 1 auto;min-width:8em}
+.page-command-bar .btn,.page-command-bar .page-history-actions,.page-command-bar .page-save-status,.page-command-bar .page-destination-actions .caption{flex:none;white-space:nowrap}
+.page-command-bar.has-selection .page-pdf-pane-toggle{display:none}
+.page-command-bar.has-selection .page-selection-tools,.page-command-bar.has-selection .page-destination-actions{flex:none}
+.page-command-bar.has-selection .page-selection-count{max-width:12em}
+.check-inline{flex:none;white-space:nowrap}
+.page-volume-tabs{box-shadow:none;border-bottom:1px solid var(--border)}
+.page-volume-tab b{background:var(--surface-sunken)}
+/* 置き場所（レーン）は沈んだ面、ページは白い紙。図と地を分けて、掴めるものを浮かせる。 */
+.page-card .thumbnail-board .volume-panel{border-color:transparent;background:var(--surface-sunken)}
+.page-card .thumbnail-board .volume-panel.inbox{border-color:var(--attention-border);background:var(--attention-subtle)}
+.page-card .thumbnail-board .volume-panel:not(.inbox) .volume-head{background:transparent}
+.page-card .thumbnail-board .volume-panel:not(.inbox) .volume-head:hover{background:var(--hover-wash)}
+.page-card .thumbnail-board .volume-head{border-bottom-color:color-mix(in srgb,var(--text) 10%,transparent);border-radius:var(--r-lg) var(--r-lg) 0 0}
+.page-card .thumbnail-board .page-empty-drop{border-color:var(--border-strong);background:transparent}
+/* 置き場所の名前とページ数が重なっていた。名前側を縮めて折り返し、ページ数は縮めない。 */
+.thumbnail-board .volume-head>div:first-child{flex:1 1 auto;min-width:0}
+.thumbnail-board .volume-head h3{overflow-wrap:anywhere}
+.volume-head-meta{flex:none}
+.page-thumb-card{box-shadow:var(--shadow-sheet)}
+.page-thumb-card.selected-row{box-shadow:0 0 0 2px var(--accent)}
+.page-thumb-paper{border-radius:2px;background:var(--surface-sunken)}
+.page-board-empty{border-color:var(--border-strong);background:var(--surface-subtle)}
+
+/* ---- 提出用PDF ---- */
+/* 出力前チェックは「結論の帯＋項目の一覧」。項目ごとに色付きの箱を重ねない。
+   問題のある項目は左の印（塗り＝止まる／線＝確認）と右のボタンで示す。 */
+.final-preflight-summary{padding:14px 18px;border-left-width:4px;border-radius:var(--r-md)}
+.final-preflight-summary.ready{border-left-color:var(--success)}
+.final-preflight-summary.attention{border-left-color:var(--attention)}
+.final-preflight-summary strong{font-size:17px}
+.final-preflight-list{margin-top:4px}
+.final-preflight-row,.final-preflight-row.attention,.final-preflight-row.danger{margin-top:0;padding:12px 6px;border:0;border-top:1px solid var(--border);border-radius:0;background:transparent}
+.final-preflight-list>.final-preflight-row:first-child{border-top:0}
+.final-preflight-mark{width:24px;height:24px;font-size:14px;line-height:1}
+.final-preflight-row.ok .final-preflight-mark{background:transparent;box-shadow:inset 0 0 0 1.5px var(--success)}
+.final-preflight-row.attention .final-preflight-mark{background:var(--attention-subtle);box-shadow:inset 0 0 0 1.5px var(--attention)}
+.final-preflight-row.danger .final-preflight-mark{background:var(--danger);color:#fff}
+.final-preflight-row.attention>div strong{color:var(--attention)}
+.final-preflight-row.danger>div strong{color:var(--danger)}
+.final-card .large-number{font-size:30px;font-weight:700}
+.freshness{border-color:var(--border)}
+
+/* ---- 通知・ダイアログ・起動/終了 ---- */
+.notice{border-left:4px solid var(--accent);border-radius:var(--r-lg)}
+.notice.warn{border-left-color:var(--attention)}
+.notice.danger{border-left-color:var(--danger)}
+.error-panel{border-left-width:4px;border-left-color:var(--danger)}
+.modal{background:rgba(23,35,58,.46)}
+.modal-head{padding:14px 20px}
+.modal-head h2{font-size:20px;font-feature-settings:"palt"}
+.confirm-actions{padding:14px 20px;border-top:1px solid var(--border);background:var(--surface-subtle)}
+.popover,.pack-menu{border-radius:var(--r-lg)}
+.progress-track{height:4px;overflow:hidden;border-radius:2px}
+.app-loading-screen,.shutdown-screen{background:var(--bg)}
+.app-loading-card,.shutdown-card{border-radius:var(--r-xl);box-shadow:var(--shadow-sheet)}
+.app-loading-mark,body.app-load-failed .app-loading-mark{width:44px;height:44px;margin-bottom:6px;border-radius:0;background:none;box-shadow:none;color:var(--accent);--brand-knockout:var(--surface)}
+body.app-load-failed .app-loading-mark{color:var(--danger)}
+.shutdown-mark{background:var(--accent-subtle);color:var(--accent)}
+
+/* 一式の一覧: 長い名前は省略せず折り返す。同じ月の一式は先頭が同じで、末尾で見分けるため。 */
+.pack-menu{width:min(580px,calc(100vw - 32px))}
+.pack-option-copy strong{white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+/* 登録済み原稿の表は「状態」列が320px固定で、狭い画面では原稿名の列が0幅になり
+   1文字ずつ縦に折れていた。狭い幅では1件を「名前の下に状態」の縦積みにする。 */
+@media(max-width:760px){
+  .workbook-table,.workbook-table tbody{display:block}
+  .workbook-table thead{display:block}
+  .workbook-table tr{display:grid;grid-template-columns:42px minmax(0,1fr);border-bottom:1px solid var(--border)}
+  .workbook-table tbody tr:last-child{border-bottom:0}
+  .workbook-table th,.workbook-table td{height:auto;border-bottom:0}
+  .workbook-table th.pdf-status-col{display:none}
+  .workbook-table th{display:flex;align-items:center;min-height:44px}
+  .workbook-table td.pdf-status-col{grid-column:2;width:auto;padding-top:0;white-space:normal}
+  .registered-card .table-shell{overflow-x:visible}
+}
+/* ---- 狭い画面: 表紙は上の帯になり、タブは下の作業面につながる ---- */
+@media(max-width:760px){
+  .sidebar{padding:6px 8px 0;border-bottom:0}
+  .nav-menu{gap:2px}
+  .nav-item{padding:0 12px;border-radius:var(--r-md) var(--r-md) 0 0}
+  .nav-item:focus-visible{outline-offset:-3px}
+  .pack-select-wrap{flex:1 1 auto}
+  .pack-select-button{max-width:100%}
+  .global-status{flex:0 1 auto}
+  .global-status{padding:0 12px}
+  .step-bar{padding:0 14px;overflow-x:auto}
+  .page-head h2{font-size:24px}
+  .page-head.dashboard-purpose h2{font-size:24px}
+  .source-folder-bar{align-items:stretch}
+  /* 見出しと右のボタンが横に並んだまま、見出し側が数文字幅に潰れていた。 */
+  .card-head{flex-wrap:wrap}
+  .card-head>div:first-child{flex:1 1 220px;min-width:0}
+  .source-folder-options>summary{padding-right:2px}
+  .source-folder-options>summary::after{position:static}
+}
