@@ -5219,6 +5219,13 @@ function Start-ExcelRenderWatchdog($Excel) {
     $excelPid = Get-OwnedExcelProcessId $Excel
     if ($excelPid -le 0) { return }
     $Script:OwnedExcelProcessId = $excelPid
+    $claimDir = [string]$env:REPORTBINDER_OFFICE_CLAIM_DIR
+    if ($claimDir) {
+        $owner = Get-Process -Id $excelPid -ErrorAction Stop
+        if ($owner.ProcessName -ieq 'EXCEL') {
+            [IO.File]::WriteAllText((Join-Path $claimDir ("EXCEL-{0}.txt" -f $owner.Id)), [string]$owner.StartTime.ToUniversalTime().Ticks)
+        }
+    }
     $runDir = Join-Path ([IO.Path]::GetTempPath()) 'ReportBinderExcelWatchdog'
     try { New-Item -ItemType Directory -Path $runDir -Force | Out-Null } catch { return }
     $runId = [Guid]::NewGuid().ToString('N')
@@ -6230,15 +6237,6 @@ function Render-Workbook([string]$Language, [string]$WorkbookId, $SharedExcel = 
                 $timingsMs.excelStartup = 0
                 try { $excel.DisplayAlerts = $false; $excel.EnableEvents = $false; $excel.ScreenUpdating = $false } catch { }
             }
-            $envInfo = Get-CachedRenderEnvironment $excel
-            $Script:CurrentRenderEnvFingerprint = Get-RenderEnvironmentFingerprint $envInfo
-            $Script:CurrentRenderEnvInfo = $envInfo
-            if (-not $Script:RenderEnvironmentCompared) {
-                $warnings += Compare-And-SaveEnvironment $Language $envInfo
-                Write-JsonFile (Join-Path $workspace "logs\render-env_$versionId.json") $envInfo
-                $Script:RenderEnvironmentCompared = $true
-            }
-
             if ($packagePrintSettingsPrepared) {
                 $steps += "Excelを開く前に印刷設定を準備: $([int](Get-DataProperty $excelPackagePreparation 'sheetsPrepared' 0)) シート"
             } elseif ($excelPackagePreparation -and $excelPackagePreparation.ok -eq $false) {
@@ -6250,6 +6248,16 @@ function Render-Workbook([string]$Language, [string]$WorkbookId, $SharedExcel = 
             $book = Open-ExcelWorkbookSafe $excel $tmpPath $true
             $timingsMs.excelOpen = [int64]$excelOpenTimer.ElapsedMilliseconds
             try { $book.CheckCompatibility = $false } catch { }
+
+            if ($env:REPORTBINDER_EXCEL_PRINTER) { $excel.ActivePrinter = $env:REPORTBINDER_EXCEL_PRINTER }
+            $envInfo = Get-CachedRenderEnvironment $excel
+            $Script:CurrentRenderEnvFingerprint = Get-RenderEnvironmentFingerprint $envInfo
+            $Script:CurrentRenderEnvInfo = $envInfo
+            if (-not $Script:RenderEnvironmentCompared) {
+                $warnings += Compare-And-SaveEnvironment $Language $envInfo
+                Write-JsonFile (Join-Path $workspace "logs\render-env_$versionId.json") $envInfo
+                $Script:RenderEnvironmentCompared = $true
+            }
 
             $sheetSetupTimer = [Diagnostics.Stopwatch]::StartNew()
             $inspected = @()

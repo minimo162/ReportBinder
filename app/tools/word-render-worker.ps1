@@ -54,6 +54,15 @@ public static class ReportBinderWordNative {
         if ($newWordPids.Count -eq 1) { $wordPid = $newWordPids[0] }
     }
     $result.ownedProcessId = $wordPid
+    if ($wordPid -gt 0 -and $wordPid -notin $existingWordPids) {
+        $claimDir = [string]$env:REPORTBINDER_OFFICE_CLAIM_DIR
+        if ($claimDir) {
+            $owner = Get-Process -Id $wordPid -ErrorAction Stop
+            if ($owner.ProcessName -ieq 'WINWORD') {
+                [IO.File]::WriteAllText((Join-Path $claimDir ("WINWORD-{0}.txt" -f $owner.Id)), [string]$owner.StartTime.ToUniversalTime().Ticks)
+            }
+        }
+    }
     $word.Visible = $false
     $word.DisplayAlerts = 0
     try { $word.AutomationSecurity = 3 } catch { }

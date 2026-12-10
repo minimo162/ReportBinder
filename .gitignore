@@ -12,6 +12,8 @@ app/history/
 app/snapshots/
 app/jobs/
 app/thirdparty-cache/
+.verify-evidence/
+.claude/skills/verify-report-binder
 
 # Local/user-specific configuration
 app/config.json
@@ -47,3 +49,4 @@ Thumbs.db
 Desktop.ini
 .vscode/
 .idea/
+.claude/

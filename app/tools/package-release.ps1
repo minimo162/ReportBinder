@@ -4,13 +4,34 @@
     [Parameter(Mandatory=$false)]
     [switch]$SharedFolderOnly,
     [Parameter(Mandatory=$false)]
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$SkipEvidenceGate
 )
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
+if ($SkipEvidenceGate) {
+    $skipError = 'SkipEvidenceGate is restricted to verify-run temporary directories.'
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd($separator)
+    $tempPrefix = $tempRoot + $separator
+    if (-not $OutputDir.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $OutputDir.Substring($tempRoot.Length) -notmatch '(?i)[\\/]verify-run-[a-z0-9_-]+([\\/]|$)') {
+        throw $skipError
+    }
+
+    # A junction or symlink below TEMP could redirect the build outside it.
+    for ($path = $OutputDir.TrimEnd($separator); $path.Length -gt $tempRoot.Length; $path = [IO.Path]::GetDirectoryName($path)) {
+        try {
+            $attributes = [IO.File]::GetAttributes($path)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            continue
+        }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw $skipError }
+    }
+}
 $rootPrefix = $root
 if (-not $rootPrefix.EndsWith([IO.Path]::DirectorySeparatorChar)) {
     $rootPrefix += [IO.Path]::DirectorySeparatorChar
@@ -18,7 +39,6 @@ if (-not $rootPrefix.EndsWith([IO.Path]::DirectorySeparatorChar)) {
 if ($OutputDir -eq $root -or $OutputDir.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw '出力先にはReportBinderの元フォルダー配下を指定できません。'
 }
-New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 function Invoke-SelfCheck {
     $script = Join-Path $root 'app\tools\selfcheck.py'
@@ -103,7 +123,7 @@ function Remove-RuntimeFiles([string]$StageRoot) {
 
 function Remove-ReleaseDevelopmentFiles([string]$StageRoot) {
     foreach ($relativePath in @(
-        '.git', '.github', '.agents', '.codex', '.gitignore',
+        '.git', '.github', '.agents', '.codex', '.gitignore', '.claude', '.verify-evidence', 'AGENTS.md', 'CLAUDE.md',
         'app\lib\pdfbox\src', 'app\lib\pdfbox\build.ps1',
         'app\tools\fixtures', 'app\tools\selfcheck.py',
         'app\tools\schema-v3-selfcheck.ps1', 'app\tools\source-adapter-selfcheck.ps1',
@@ -297,7 +317,7 @@ function Assert-SharedFolderLayout([string]$StageRoot) {
 }
 
 function Copy-ReleaseSource([string]$StageRoot) {
-    $excludedTopLevelNames = @('.git', '.github', '.agents', '.codex', '.gitignore', 'tmp')
+    $excludedTopLevelNames = @('.git', '.github', '.agents', '.codex', '.gitignore', '.claude', '.verify-evidence', 'AGENTS.md', 'CLAUDE.md', 'tmp')
     foreach ($item in (Get-ChildItem -LiteralPath $root -Force)) {
         if ($excludedTopLevelNames -contains $item.Name) { continue }
         Copy-Item -LiteralPath $item.FullName -Destination $StageRoot -Recurse -Force
@@ -370,6 +390,17 @@ function Publish-SharedFolderStage([string]$StageRoot, [string]$TargetRoot) {
     }
     # 呼び出し元はこの戻り値をそのまま開くので、作成したフォルダーのパス1つだけを返す。
     return [string]$TargetRoot
+}
+
+function Invoke-ReleaseEvidenceGate {
+    if ($SkipEvidenceGate) { return }
+    $skill = Join-Path $root '.agents\skills\verify-report-binder'
+    $verify = Join-Path $skill 'scripts\Invoke-Verify.ps1'
+    $gate = Join-Path $env:USERPROFILE '.agents\skills\assert-evidence\scripts\Test-VerifyEvidence.ps1'
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $verify -Tier Fast | Out-Host
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $gate -RepoRoot $root -RequiredTier fast -RequiredFeatureIds @('F-01','F-02','F-03') -ScanPaths (Join-Path $skill 'fixtures') | Out-Host
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 function New-SharedFolderRelease {
@@ -459,6 +490,8 @@ if ($SharedFolderOnly) {
     # 共有配布作成では、実際に配布するstagingの依存物と完成レイアウトだけを検証する。
     # 共有フォルダー版は、ネットワーク接続なしで各PCへローカル展開できる完成版に限定する。
     Invoke-ThirdPartyCheck $true
+    Invoke-ReleaseEvidenceGate
+    [void][IO.Directory]::CreateDirectory($OutputDir)
     $sharedFolder = New-SharedFolderRelease
     Write-Host "共有フォルダー用の完成フォルダーを作成しました:`n$sharedFolder"
     if (-not $NoOpen) {
@@ -484,6 +517,8 @@ Invoke-ThirdPartyCheck $false
 # The offline-complete release must contain its own verified portable JRE even if system Java exists.
 Invoke-ThirdPartyCheck $true
 
+Invoke-ReleaseEvidenceGate
+[void][IO.Directory]::CreateDirectory($OutputDir)
 $offline = New-ReleaseZip 'オフライン完結版' $true
 $online  = New-ReleaseZip 'オンライン導入版' $false
 Write-Host "作成しました:`n$offline`n$online"

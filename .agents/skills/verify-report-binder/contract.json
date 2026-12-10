@@ -1,0 +1,12 @@
+{
+  "app": "report-binder",
+  "requiredFeatures": {
+    "fast": [
+      "F-01",
+      "F-02",
+      "F-03"
+    ]
+  },
+  "stepTimeoutSec": 300,
+  "stallTimeoutSec": 90
+}
