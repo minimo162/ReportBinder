@@ -347,6 +347,8 @@ try {
     Invoke-Checked 'Pack change regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'pack-change-selfcheck.ps1'))
     Invoke-Checked 'Sheet assignment regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $repoRoot 'tests\sheet-assignment-regression.ps1'))
     Invoke-Checked 'Speed regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $repoRoot 'tests\speed-regression.ps1'))
+    # 起動した実サーバーで、フォルダー選択からの取り込み・配置・診断を見る。同梱JREとOfficeを使うためFullだけ。
+    Invoke-Checked 'Quick intake and diagnostics regression' $python.file (@($python.prefix) + @((Join-Path $repoRoot 'tests\quick-intake-and-diagnostics.py')))
     Invoke-Checked 'History logic regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'history-logic-selfcheck.ps1'))
     Invoke-Checked 'Custom pack workflow regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'custom-pack-workflow-selfcheck.ps1'))
     # この3本は書かれていたのに、どのCI経路からも呼ばれていなかった。原稿アダプタは

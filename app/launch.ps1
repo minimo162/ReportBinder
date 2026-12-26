@@ -77,6 +77,23 @@ function Test-StagedTreeIntegrity([string]$StageAppRoot) {
     return [pscustomobject]@{ Verified = $true; Reason = 'ok'; Message = ("{0} ファイルを照合しました。" -f $seen.Count); FileCount = $seen.Count }
 }
 
+# 「資料をPDFにまとめる.cmd」の窓に、ブラウザーが開くまで何が起きているかを出す。
+$showStartupMessage = (-not $LocalRuntime -and -not $Diagnostics -and $env:REPORTBINDER_NO_BROWSER -ne '1')
+if ($showStartupMessage) {
+    Write-Host ''
+    Write-Host '  ReportBinder を起動しています。まもなくブラウザが開きます（15〜30秒ほどかかる場合があります）...'
+}
+
+# 実際の起動は、画面を持たない別プロセス（ローカル版の launch.ps1）が続ける。その起動がブラウザーを
+# 開くか終わるまでメッセージを出しておく。合図が来なくても一定時間で閉じ、窓は残さない。
+function Wait-BrowserHandoff($Process, $OpenedEvent) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ($OpenedEvent.WaitOne(200)) { return }
+        try { if ($Process.HasExited) { return } } catch { return }
+    }
+}
+
 # The shared launcher is intentionally thin. It reads one small version file, installs
 # that immutable app version under LocalAppData when necessary, then restarts this
 # launcher from the local copy. Heavy PowerShell, web, Java and PDFBox files are never
@@ -156,7 +173,17 @@ if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
         $qShared = '"' + ($script:SharedAppRoot -replace '"','\"') + '"'
         $bootstrapArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $qLauncher -LocalRuntime -SharedAppRoot $qShared"
         if ($Diagnostics) { $bootstrapArgs += ' -Diagnostics' }
-        Start-Process -FilePath $psExeBootstrap -ArgumentList $bootstrapArgs -WindowStyle Hidden | Out-Null
+        $openedEvent = $null
+        if ($showStartupMessage) {
+            # 合図は環境変数で渡した名前のイベント。作れなくても起動は続ける。
+            try {
+                $eventName = 'Local\ReportBinder.BrowserOpened.' + [Guid]::NewGuid().ToString('N')
+                $openedEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $eventName)
+                $env:REPORTBINDER_BROWSER_OPENED_EVENT = $eventName
+            } catch { $openedEvent = $null }
+        }
+        $bootstrapProcess = Start-Process -FilePath $psExeBootstrap -ArgumentList $bootstrapArgs -WindowStyle Hidden -PassThru
+        if ($null -ne $openedEvent) { try { Wait-BrowserHandoff $bootstrapProcess $openedEvent } catch { } }
         exit 0
     } catch {
         $script:BootstrapWarning = $_.Exception.Message
@@ -584,6 +611,18 @@ h1{margin:0;font-size:18px;line-height:1.45}p{margin:0;color:#6b6f76;font-size:1
 }
 
 
+function Send-BrowserOpenedSignal {
+    # 起動中メッセージの窓を閉じてよい合図。直接起動などで待っている側がいなければ何もしない。
+    $eventName = [string]$env:REPORTBINDER_BROWSER_OPENED_EVENT
+    if ([string]::IsNullOrWhiteSpace($eventName)) { return }
+    $openedEvent = $null
+    try {
+        $openedEvent = [System.Threading.EventWaitHandle]::OpenExisting($eventName)
+        [void]$openedEvent.Set()
+    } catch { }
+    finally { if ($null -ne $openedEvent) { $openedEvent.Dispose() } }
+}
+
 function Open-EdgeBrowser([string]$Url) {
     if ($env:REPORTBINDER_NO_BROWSER -eq '1') { return $true }
     # ReportBinder must open Microsoft Edge explicitly. Do not use raw URL / explorer / rundll32
@@ -596,6 +635,7 @@ function Open-EdgeBrowser([string]$Url) {
         try {
             Start-Process -FilePath $edge -ArgumentList @($target) -ErrorAction Stop | Out-Null
             Add-LaunchLog "Browser target opened by Microsoft Edge. Edge=$edge Target=$target"
+            Send-BrowserOpenedSignal
             return $true
         } catch { Add-LaunchLog ("Browser open via Microsoft Edge failed: " + $_.Exception.Message) }
     } else {
@@ -606,6 +646,7 @@ function Open-EdgeBrowser([string]$Url) {
         try {
             Start-Process -FilePath ("microsoft-edge:" + $target) -ErrorAction Stop | Out-Null
             Add-LaunchLog "Browser opened by microsoft-edge protocol fallback."
+            Send-BrowserOpenedSignal
             return $true
         } catch { Add-LaunchLog ("Browser open via microsoft-edge protocol failed: " + $_.Exception.Message) }
     }
@@ -617,6 +658,7 @@ function Open-EdgeBrowser([string]$Url) {
         $cmdArgs = '/c start "" msedge.exe "' + $escapedTarget + '"'
         Start-Process -FilePath $cmdExe -ArgumentList $cmdArgs -WindowStyle Hidden -ErrorAction Stop | Out-Null
         Add-LaunchLog "Browser opened by msedge command fallback."
+        Send-BrowserOpenedSignal
         return $true
     } catch { Add-LaunchLog ("Browser open via msedge command fallback failed: " + $_.Exception.Message) }
 

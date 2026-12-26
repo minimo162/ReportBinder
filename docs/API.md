@@ -171,6 +171,52 @@ V4の`/api/submission-files`、`/api/workbooks/register*`、`/api/workbooks/rend
 
 状態変更は`events`へ最大100件保存され、操作、操作者、日時、コメント、提出時指紋を追跡できます。ダッシュボードの`packProgress`は、出力完了後も`review-draft / in-review / review-changes / review-stale / complete`を区別します。
 
+## 取り込み・配置・診断の追加API（2026-12-26）
+
+すべて既存の `/api/...` と同じトークン認証を使います。
+
+### POST /api/v2/quick-start-folder
+
+資料フォルダーを設定し、一式が無ければフォルダー名で作成して、取り込み候補を返します。
+
+```json
+{ "openDialog": true, "autoCreatePack": true }
+```
+
+`sourceDir` で場所を直接指定することもできます。ダイアログを取り消すと `{ "ok": true, "cancelled": true }` を返します。応答は `sourceDir` / `outputDir` / `packId` / `packName` / `autoCreatedPack` / `candidates` / `state` を含みます。
+
+### POST /api/v2/sources/register-batch の追加指定
+
+- `autoFallbackToFirstTarget`: 配置先が決まらない原稿を、必要原稿の指定→一式の新規項目配置先→最初の出力先の順で決めます。
+- `autoStartRender`: 登録した原稿の変換を続けて始めます。
+- `excelSheetSelectionMode`: `numeric-only`（`numeric` も受理）または `all-visible`（`all_visible` も受理）。
+
+応答は `registeredSourceIds` / `resolvedTargets` / `jobId` / `job` / `renderStarted` / `renderMessage` を返します。別の変換が動作中の場合は `renderStarted: false` と理由の `renderMessage` を返し、登録は取り消しません。
+
+### POST /api/v2/sources/switch-sheet-mode
+
+```json
+{ "packId": "...", "sourceId": "...", "excelSheetSelectionMode": "all-visible", "autoStartRender": true }
+```
+
+Excel原稿のシートの選び方を変えて変換し直します。応答の `renderStarted` / `renderMessage` は register-batch と同じです。`PATCH /api/v2/sources/{sourceId}` も `autoStartRender` を受け取ります。
+
+### POST /api/v2/items/assign-unassigned
+
+```json
+{ "packId": "...", "targetId": "main", "includeExcludedByUser": false }
+```
+
+出力先が未定のページをまとめて配置します。`includeExcludedByUser: false` では利用者が外したページ（`excludedByUser`）を動かしません。応答の `snapshotId` は `POST /api/v2/layout/restore`（組み込み区分は `/api/layout/restore`）で元に戻せます。
+
+### GET /api/v2/sources/preflight?packId=...
+
+作成前の点検です。`issues[]` の `severity`（`error` / `warning`）、`code`（`missing` / `locked` / `empty` / `open-in-app` / `no-numeric-sheets` / `stale` / `output-locked`）、`message`、`nextAction` を返します。
+
+### GET /api/state の追加項目
+
+原稿ごとに `lockStatus` / `humanHint` / `excludedVisibleSheets` / `availableVisibleSheets` / `lastRenderErrorCode` / `lastRenderHumanError`、ページごとに `excludedByUser` を返します。`excelSheetSelectionMode` は `numeric-only` / `all-visible` で返します。
+
 ## GET /api/state
 
 設定、workbook、page、volume状態、サマリー、PDF.js配置状態を返します。`pdfjsPresent` / `pdfjsMode` はファイル配置の診断値であり、V5の画面プレビューがPDF.jsを使用していることを示すものではありません。

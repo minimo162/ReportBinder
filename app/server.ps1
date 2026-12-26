@@ -2324,6 +2324,7 @@ function Update-LegacyCompatibilityViewFromV3($Structure) {
                     volume = Get-LegacyVolumeFromTargetId ([string](Get-DataProperty $Structure 'language' 'ja')) ([string](Get-DataProperty $item 'targetId' 'unassigned'))
                     order = Get-DataProperty $item 'order' 0
                     enabled = [bool](Get-DataProperty $item 'enabled' $true)
+                    excludedByUser = [bool](Get-DataProperty $item 'excludedByUser' $false)
                     numberingMode = [string](Get-DataProperty $item 'numberingMode' 'visible')
                     numberingManual = [bool](Get-DataProperty $item 'numberingManual' $false)
                     pageRange = Get-DataProperty $item 'pageRange' $null
@@ -2472,6 +2473,7 @@ function Sync-StructureV3FromLegacy($Structure, [string]$Language = '') {
             targetId = Get-TargetIdFromLegacyVolume ([string](Get-DataProperty $page 'volume' 'none'))
             sectionId = [string](Get-DataProperty $oldItem 'sectionId' 'body'); order = Get-DataProperty $page 'order' 0
             enabled = [bool](Get-DataProperty $page 'enabled' $true); title = [string](Get-DataProperty $page 'title' $sheetName); sourceTitle = $sheetName
+            excludedByUser = [bool](Get-DataProperty $page 'excludedByUser' $false)
             numberingMode = [string](Get-DataProperty $page 'numberingMode' 'visible'); numberingManual = [bool](Get-DataProperty $page 'numberingManual' $false)
             artifactId = $artifactId; pageRange = Get-DataProperty $page 'pageRange' (Get-DataProperty $oldItem 'pageRange' $null); legacyContentPdf = $relativePdf; legacyPage = $page
         }
@@ -3009,8 +3011,25 @@ function Get-SheetOrderNumber([string]$SheetName) {
 }
 
 function Get-FileOrderNumber([string]$FileName) {
-    if ($FileName -match '_(?<num>\d{1,4})_') { return [int]$matches['num'] }
+    # \d は全角数字にも一致するが、[int] に変換できずに原稿の変換ごと失敗する。画面と同じ半角だけを番号とみなす。
+    if ($FileName -match '_(?<num>[0-9]{1,4})_') { return [int]$matches['num'] }
     return 999999
+}
+
+function Get-FileNameOrderKey([string]$FileName) {
+    # ファイルの前後を、文字列の大小だけで比べられる形にする。画面（app.js の pageSort）と同じく「_01_」の番号、
+    # 名前の順に比べ、名前の中の数字は数として扱う（「10_補足」を「1_表紙」や「2_本文」より前に置かない）。
+    # 1ページ差し込むたびに並びの中の原稿すべてについて呼ばれるので、一度作った結果を使い回す。
+    if ($null -eq $Script:FileNameOrderKeys) { $Script:FileNameOrderKeys = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal) }
+    if ($Script:FileNameOrderKeys.ContainsKey($FileName)) { return $Script:FileNameOrderKeys[$FileName] }
+    $name = $FileName.ToUpperInvariant()
+    $natural = $name
+    for ($digit = 0; $digit -le 9; $digit++) { $natural = $natural.Replace([char](0xFF10 + $digit), [char](0x30 + $digit)) }
+    $natural = [regex]::Replace($natural, '[0-9]+', { param($digits) $digits.Value.TrimStart('0').PadLeft(30, '0') })
+    # 区切りのタブはファイル名に使えず、どの文字よりも前に並ぶ。
+    $key = "{0:D10}`t{1}`t{2}" -f [int](Get-FileOrderNumber $FileName), $natural, $name
+    $Script:FileNameOrderKeys[$FileName] = $key
+    return $key
 }
 
 function Get-OrderHint([string]$FileName, [string]$SheetName) {
@@ -3458,7 +3477,200 @@ function Test-SourceCandidate($Context) {
     return [pscustomobject][ordered]@{ ok = $true; sourceType = $sourceType; adapterId = [string]$adapter.adapterId; relativePath = $relativePath }
 }
 
-function Get-SourceCandidates([string[]]$SourceTypes = @('excel')) {
+# ---- 原稿ファイルの状態と、Excelシートの選択診断 ----------------------------------
+# 「開かれている」「使用中」「無い」「空」を、変換を始める前に平易な言葉で伝える。
+# フォルダーの一覧は1回だけ取り、存在・サイズ・Officeの一時ファイル（~$）をそこから
+# 判定する。読み取りオープンの確認はファイルごとに必要なので、遅い共有フォルダーで
+# 画面全体を待たせないよう時間の上限を置き、確認できなかった分は verified=false にする。
+$Script:SourceHealthProbeBudgetMs = 2000
+
+function Get-FailureWin32Code($ErrorInput, [string]$Detail = '') {
+    # 0x8007xxxx の下位16ビット（32/33=使用中、2/3=見つからない、5=権限、39/112=空き容量）。
+    # OSの表示言語で文面が変わっても判定できるよう、メッセージより先にこちらを見る。
+    $exception = $null
+    if ($ErrorInput -is [System.Management.Automation.ErrorRecord]) { $exception = $ErrorInput.Exception }
+    elseif ($ErrorInput -is [Exception]) { $exception = $ErrorInput }
+    for ($depth = 0; $null -ne $exception -and $depth -lt 6; $depth++) {
+        $hresult = [int]$exception.HResult
+        if (($hresult -band 0xFFFF0000) -eq 0x80070000) { return [int]($hresult -band 0xFFFF) }
+        $exception = $exception.InnerException
+    }
+    if ([string]$Detail -match 'HResult=0x8007([0-9A-Fa-f]{4})') { return [Convert]::ToInt32([string]$Matches[1], 16) }
+    return 0
+}
+
+function New-SourceHealthContext([string]$SubmissionDir, [int]$ProbeBudgetMs = -1) {
+    $context = [pscustomobject]@{
+        directory = ([string]$SubmissionDir).Trim(); available = $false
+        sizes = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::OrdinalIgnoreCase)
+        ownerFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        budgetMs = $(if ($ProbeBudgetMs -ge 0) { $ProbeBudgetMs } else { [int]$Script:SourceHealthProbeBudgetMs })
+        timer = [Diagnostics.Stopwatch]::StartNew()
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$context.directory)) { return $context }
+    # 「D:」だけだと、ドライブの直下ではなくそのドライブの現在位置を指してしまう。
+    if ([string]$context.directory -match '^[A-Za-z]:$') { $context.directory = [string]$context.directory + '\' }
+    try {
+        foreach ($file in ([IO.DirectoryInfo]::new([string]$context.directory)).GetFiles()) {
+            if ($file.Name.StartsWith('~$')) { [void]$context.ownerFiles.Add($file.Name) }
+            else { $context.sizes[$file.Name] = [int64]$file.Length }
+        }
+        $context.available = $true
+    } catch { }
+    return $context
+}
+
+function Test-OfficeOwnerFilePresent($Context, [string]$FileName) {
+    if ($Context.ownerFiles.Count -eq 0) { return $false }
+    # Excelは「~$」＋ファイル名。Word・PowerPointは名前の長さによって先頭1～2文字を「~$」に置き換える。
+    $names = @('~$' + $FileName)
+    if ([IO.Path]::GetExtension($FileName) -in @('.docx','.pptx')) {
+        if ($FileName.Length -gt 1) { $names += ('~$' + $FileName.Substring(1)) }
+        if ($FileName.Length -gt 2) { $names += ('~$' + $FileName.Substring(2)) }
+    }
+    foreach ($name in $names) { if ($Context.ownerFiles.Contains($name)) { return $true } }
+    return $false
+}
+
+function Get-SourceFileHealth($Context, [string]$RelativePath) {
+    $missingHint = '元のファイルが見つかりません。移動または名前変更された場合は「付け替え」を行ってください。'
+    $emptyHint = 'ファイルの中身が空（0バイト）のため取り込めません。'
+    $health = [pscustomobject][ordered]@{ lockStatus = 'ok'; humanHint = ''; verified = $true }
+    $fileName = ''
+    try { $fileName = [IO.Path]::GetFileName([string]$RelativePath) } catch { }
+    if (-not [bool]$Context.available) {
+        # 1件ずつ「付け替え」を促すと、フォルダーごと見えないときに直し方を誤らせる。
+        $health.lockStatus = 'missing'
+        $health.humanHint = '原稿フォルダーを開けません。共有フォルダーやVPNの接続、フォルダーの移動・名前変更を確認してください。'
+        return $health
+    }
+    if ([string]::IsNullOrWhiteSpace($fileName) -or -not $Context.sizes.ContainsKey($fileName)) {
+        $health.lockStatus = 'missing'; $health.humanHint = $missingHint; return $health
+    }
+    $fullPath = Join-Path ([string]$Context.directory) $fileName
+    if ([int64]$Context.sizes[$fileName] -le 0) {
+        # 共有フォルダーの一覧は、書き込み直後に古いサイズを返すことがある。0バイトのときだけ取り直す。
+        $length = 0
+        try { $entry = [IO.FileInfo]::new($fullPath); $entry.Refresh(); if ($entry.Exists) { $length = [int64]$entry.Length } } catch { }
+        if ($length -le 0) { $health.lockStatus = 'empty'; $health.humanHint = $emptyHint; return $health }
+    }
+    if ($Context.timer.ElapsedMilliseconds -ge [int]$Context.budgetMs) { $health.verified = $false }
+    else {
+        $probe = $null
+        try { $probe = Open-FileSharedRead $fullPath }
+        catch {
+            $code = Get-FailureWin32Code $_
+            if ($code -in @(2, 3)) { $health.lockStatus = 'missing'; $health.humanHint = $missingHint }
+            else {
+                $health.lockStatus = 'locked'
+                $health.humanHint = $(if ($code -eq 5) { 'このファイルを読み取る権限がないため取り込めません。アクセス権を確認してから再度お試しください。' }
+                    elseif ($code -in @(32, 33)) { '別のアプリで使用中のため読み取れません。ファイルを閉じてから再度お試しください。' }
+                    else { 'ファイルを読み取れません。共有フォルダーやネットワークの接続を確認してから再度お試しください。' })
+            }
+            return $health
+        } finally { if ($null -ne $probe) { $probe.Dispose() } }
+    }
+    if (Test-OfficeOwnerFilePresent $Context $fileName) {
+        $health.lockStatus = 'open-in-app'
+        $appName = $(switch ([IO.Path]::GetExtension($fileName).ToLowerInvariant()) { '.docx' { 'Word' } '.pptx' { 'PowerPoint' } default { 'Excel' } })
+        $health.humanHint = "${appName}で開かれている可能性があります。編集中の内容を反映するには上書き保存してください。"
+    }
+    return $health
+}
+
+function Set-SourceHealthFields($Target, $Context, [string]$RelativePath) {
+    # 状態の確認に失敗しても、一覧や画面全体の取得は止めない。
+    $health = $null
+    try { $health = Get-SourceFileHealth $Context $RelativePath } catch { }
+    if ($null -eq $health) { $health = [pscustomobject]@{ lockStatus = 'ok'; humanHint = ''; verified = $false } }
+    Set-NoteProperty $Target 'lockStatus' ([string]$health.lockStatus)
+    Set-NoteProperty $Target 'humanHint' ([string]$health.humanHint)
+    Set-NoteProperty $Target 'lockStatusVerified' ([bool]$health.verified)
+}
+
+function Read-ZipXmlDocument($Archive, [string]$EntryName) {
+    $entry = $Archive.GetEntry($EntryName)
+    if ($null -eq $entry -or $entry.Length -gt 16777216) { return $null }
+    $entryStream = $null; $reader = $null
+    try {
+        $settings = [Xml.XmlReaderSettings]::new()
+        $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+        $settings.XmlResolver = $null
+        $entryStream = $entry.Open()
+        $reader = [Xml.XmlReader]::Create($entryStream, $settings)
+        $document = [Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        $document.Load($reader)
+        return $document
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $entryStream) { $entryStream.Dispose() }
+    }
+}
+
+function Read-ExcelVisibleSheetNames([string]$Path) {
+    # Excelを起動せずに、表示中のワークシート名をブック内の並び順で読む。COMの Worksheets と
+    # 同じ範囲にするため、グラフシート等は数えない。読めないとき（使用中・暗号化・破損）は
+    # $null を返す。診断のための読み取りなので、例外で登録や切り替えを止めない。
+    $stream = $null; $archive = $null
+    try {
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+        $stream = Open-FileSharedRead $Path
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
+        $workbookPart = 'xl/workbook.xml'
+        $packageRels = Read-ZipXmlDocument $archive '_rels/.rels'
+        if ($null -ne $packageRels) {
+            foreach ($relationship in $packageRels.SelectNodes("//*[local-name()='Relationship']")) {
+                if ($relationship.GetAttribute('Type').EndsWith('/officeDocument')) { $workbookPart = $relationship.GetAttribute('Target').TrimStart('/'); break }
+            }
+        }
+        $workbookXml = Read-ZipXmlDocument $archive $workbookPart
+        if ($null -eq $workbookXml) { return $null }
+        $slash = $workbookPart.LastIndexOf('/')
+        $relsPart = $(if ($slash -ge 0) { $workbookPart.Substring(0, $slash + 1) } else { '' }) + '_rels/' + $workbookPart.Substring($slash + 1) + '.rels'
+        $worksheetIds = @{}
+        $workbookRels = Read-ZipXmlDocument $archive $relsPart
+        if ($null -eq $workbookRels) { return $null }
+        foreach ($relationship in $workbookRels.SelectNodes("//*[local-name()='Relationship']")) {
+            if ($relationship.GetAttribute('Type').EndsWith('/worksheet')) { $worksheetIds[$relationship.GetAttribute('Id')] = $true }
+        }
+        $names = @()
+        foreach ($sheet in $workbookXml.SelectNodes("/*[local-name()='workbook']/*[local-name()='sheets']/*[local-name()='sheet']")) {
+            $relationshipId = ''
+            foreach ($attribute in $sheet.Attributes) { if ($attribute.LocalName -eq 'id' -and -not [string]::IsNullOrEmpty($attribute.NamespaceURI)) { $relationshipId = $attribute.Value } }
+            if (-not $worksheetIds.ContainsKey($relationshipId)) { continue }
+            if ($sheet.GetAttribute('state') -in @('hidden','veryHidden')) { continue }
+            $names += [string]$sheet.GetAttribute('name')
+        }
+        return ,([string[]]$names)
+    } catch { return $null }
+    finally {
+        if ($null -ne $archive) { try { $archive.Dispose() } catch { } }
+        if ($null -ne $stream) { try { $stream.Dispose() } catch { } }
+    }
+}
+
+function Set-ExcelSheetDiagnosis($Workbook, $VisibleSheetNames, [string]$SelectionMode) {
+    # 「どのシートが対象で、どれが外れたか」を原稿の記録に残す。判定は変換本体と同じ関数を使う。
+    if ($null -eq $Workbook -or $null -eq $VisibleSheetNames) { return }
+    $visible = @(Get-Array $VisibleSheetNames | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+    $excluded = @()
+    if ($SelectionMode -eq 'numeric-only') { $excluded = @($visible | Where-Object { -not (Test-StrictNumericSheetName $_) }) }
+    Set-NoteProperty $Workbook 'matchedSheetCount' ([int]($visible.Count - $excluded.Count))
+    Set-NoteProperty $Workbook 'excludedVisibleSheets' ([object[]]$excluded)
+    Set-NoteProperty $Workbook 'availableVisibleSheets' ([object[]]$visible)
+}
+
+function Clear-SourceRenderFailure($Workbook) {
+    # 直前の失敗を消す。片方の項目だけ残ると、直した後も画面に古い原因が出続ける。
+    Set-NoteProperty $Workbook 'lastError' ''
+    Set-NoteProperty $Workbook 'lastErrorUser' ''
+    Set-NoteProperty $Workbook 'lastErrorAt' $null
+    Set-NoteProperty $Workbook 'lastRenderErrorCode' ''
+    Set-NoteProperty $Workbook 'lastRenderHumanError' ''
+}
+
+function Get-SourceCandidates([string[]]$SourceTypes = @('excel'), [bool]$IncludeHealth = $false) {
     $requested = @($SourceTypes | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
     if ($requested.Count -eq 0) { $requested = @('excel') }
     $result = @()
@@ -3489,6 +3701,10 @@ function Get-SourceCandidates([string[]]$SourceTypes = @('excel')) {
                 $result += $candidate
             }
         }
+    }
+    if ($IncludeHealth -and $result.Count -gt 0) {
+        $healthContext = New-SourceHealthContext ([string](Get-Paths).submissionDir)
+        foreach ($candidate in $result) { Set-SourceHealthFields $candidate $healthContext ([string](Get-DataProperty $candidate 'relativePath' '')) }
     }
     return @($result | Sort-Object relativePath, sourceType)
 }
@@ -3625,6 +3841,7 @@ function Register-Source([string]$Language, [string]$RelativePath, [string]$Pack
 
 function Register-SourcesBatch([string]$Language, $RelativePaths, [string]$PackId = '', [string]$SourceType = '') {
     $registered = @(); $errors = @(); $seen = @{}
+    $failureHealthContext = $null
     foreach ($raw in @(Get-Array $RelativePaths)) {
         $relativePath = [string]$raw
         if ([string]::IsNullOrWhiteSpace($relativePath)) { continue }
@@ -3640,12 +3857,211 @@ function Register-SourcesBatch([string]$Language, $RelativePaths, [string]$PackI
                 workbookId = [string]$workbook.workbookId; fileName = [string]$workbook.fileName; displayName = [string]$workbook.displayName
                 status = [string]$workbook.status; category = [string]$workbook.category; packId = [string]$source.packId
             }
-        } catch { $errors += [pscustomobject][ordered]@{ relativePath = $relativePath; error = $_.Exception.Message; detail = [string]$_ } }
+        } catch {
+            $registrationError = $_
+            if ($null -eq $failureHealthContext) { $failureHealthContext = New-SourceHealthContext ([string](Get-Paths).submissionDir) }
+            $failure = Get-SourceRegistrationFailure $relativePath $registrationError $failureHealthContext
+            $errors += [pscustomobject][ordered]@{ relativePath = $relativePath; code = [string]$failure.code; error = [string]$failure.message; detail = [string]$failure.technicalDetail }
+        }
     }
     return [pscustomobject][ordered]@{
         requestedCount = @(Get-Array $RelativePaths).Count; registered = @($registered); errors = @($errors)
         registeredCount = $registered.Count; errorCount = $errors.Count
     }
+}
+
+function Get-SourceRegistrationFailure([string]$RelativePath, $ErrorRecord, $HealthContext) {
+    $fileName = [string]$RelativePath
+    try { $fileName = [IO.Path]::GetFileName([string]$RelativePath) } catch { }
+    $failure = ConvertTo-HumanFriendlyError $ErrorRecord 'register' $fileName
+    # 使用中や空のファイルは、後段で「形式を確認できません」など別の原因に見えることがある。
+    try {
+        $health = Get-SourceFileHealth $HealthContext $RelativePath
+        if ([string]$health.lockStatus -in @('locked','empty')) {
+            $failure.code = $(if ([string]$health.lockStatus -eq 'locked') { 'file-locked' } else { 'empty-file' })
+            $failure.message = [string]$health.humanHint
+        }
+    } catch { }
+    return $failure
+}
+
+# ---- 一括取り込みの任意指定（配置先の自動決定・シートの選び方・続けて変換） ----------
+function Get-SourceNameTokens([string]$Text, [bool]$DropNumbers) {
+    $value = ([string]$Text).Normalize([Text.NormalizationForm]::FormKC).ToLowerInvariant()
+    # 年度・日付・回数・版は、原稿の名前ではなく毎回変わる付け足しとして扱う。
+    if ($DropNumbers) { $value = [regex]::Replace($value, '第?\p{Nd}+(?:年度|年|月|日|期|回|号|版)?', ' ') }
+    else { $value = [regex]::Replace($value, '\p{Nd}+', ' $0 ') }
+    return ,([string[]]@($value -split '[^\p{L}\p{M}\p{Nd}]+' | Where-Object { $_ }))
+}
+
+function Find-MatchingSourceRequirement($Requirements, [string]$FileName, [string]$SourceType) {
+    # 必要原稿の名前が、ファイル名の語の並びとしてそのまま含まれるときだけ一致とみなす。
+    # 最も長い名前で1つに決まらないときは、推測で選ばず「一致なし」にする。
+    $stem = [IO.Path]::GetFileNameWithoutExtension([string]$FileName)
+    $withNumbers = '|' + [string]::Join('|', [string[]](Get-SourceNameTokens $stem $false)) + '|'
+    $withoutNumbers = '|' + [string]::Join('|', [string[]](Get-SourceNameTokens $stem $true)) + '|'
+    $best = $null; $bestLength = 0; $tied = $false
+    foreach ($requirement in @(Get-Array $Requirements)) {
+        if ($SourceType -notin @(Get-Array (Get-DataProperty $requirement 'acceptedSourceTypes' @('excel','word','pdf','powerpoint')))) { continue }
+        $name = [string](Get-DataProperty $requirement 'displayName' '')
+        $tokens = [string[]](Get-SourceNameTokens $name $false)
+        $length = ([string]::Join('', $tokens)).Length
+        if ($length -lt 2) { continue }
+        $needle = '|' + [string]::Join('|', $tokens) + '|'
+        if (-not ($withNumbers.Contains($needle) -or ($name -notmatch '\p{Nd}' -and $withoutNumbers.Contains($needle)))) { continue }
+        if ($length -gt $bestLength) { $best = $requirement; $bestLength = $length; $tied = $false }
+        elseif ($length -eq $bestLength) { $tied = $true }
+    }
+    if ($tied) { return $null }
+    return $best
+}
+
+function Get-PackFirstTargetId([string]$Language, $Pack) {
+    # Get-PackTargetIds は出力先の定義が空のとき main/appendix を補う。ここでは「先頭の出力先」が
+    # 本当に定義されているときだけ返し、空なら呼び出し側で未振り分けに戻せるようにする。
+    $allowed = @(Get-PackTargetIds $Language $Pack)
+    foreach ($target in @(Get-Array (Get-DataProperty (Get-PackEffectiveTemplate $Language $Pack) 'targets' @()))) {
+        $targetId = ([string](Get-DataProperty $target 'targetId' '')).Trim().ToLowerInvariant()
+        if ($allowed -contains $targetId) { return $targetId }
+    }
+    return 'unassigned'
+}
+
+function Get-PackNewItemTargetId([string]$Language, $Pack) {
+    # 一式（ひな形）の「新しいページの配置先」。未指定なら unassigned。
+    $rules = Get-DataProperty (Get-PackEffectiveTemplate $Language $Pack) 'rules' ([ordered]@{})
+    $targetId = ([string](Get-DataProperty $rules 'newItemDestination' 'unassigned')).Trim().ToLowerInvariant()
+    return $(if (@(Get-PackTargetIds $Language $Pack) -contains $targetId) { $targetId } else { 'unassigned' })
+}
+
+function Resolve-BatchDefaultTarget([string]$Language, $Pack, $Requirement) {
+    # 優先順: 1) 必要原稿の配置先 2) 一式の「新しいページの配置先」 3) 先頭の出力先
+    $requirementTarget = ([string](Get-DataProperty $Requirement 'defaultTargetId' 'unassigned')).Trim().ToLowerInvariant()
+    if (@(Get-PackTargetIds $Language $Pack) -contains $requirementTarget) { return [pscustomobject]@{ targetId = $requirementTarget; resolvedBy = 'requirement' } }
+    $newItemTarget = Get-PackNewItemTargetId $Language $Pack
+    if ($newItemTarget -ne 'unassigned') { return [pscustomobject]@{ targetId = $newItemTarget; resolvedBy = 'template-default' } }
+    $firstTarget = Get-PackFirstTargetId $Language $Pack
+    return [pscustomobject]@{ targetId = $firstTarget; resolvedBy = $(if ($firstTarget -eq 'unassigned') { 'none' } else { 'first-target' }) }
+}
+
+function Get-BatchRequirementLinks($Structure, $Pack, $Requirements, $Entries) {
+    # 今回取り込む原稿のうち、必要原稿の枠に割り当てるもの（sourceId → requirementId）。
+    # 1枠に入るのは1件だけ。割り当て済みの枠と、同じ枠に当てはまる原稿が2件以上あって
+    # 名前がそのまま同じものも1つに決まらない枠は、推測で選ばず人に任せる。
+    $links = @{}
+    $packId = [string](Get-DataProperty $Pack 'packId' '')
+    $occupied = @{}
+    foreach ($source in @(Get-Array (Get-DataProperty $Structure 'sources' @()))) {
+        $assignedId = [string](Get-DataProperty $source 'requirementId' '')
+        if ($assignedId -and [string](Get-DataProperty $source 'packId' '') -eq $packId) { $occupied[$assignedId] = $true }
+    }
+    $matched = @(foreach ($entry in @(Get-Array $Entries)) {
+        $requirement = Find-MatchingSourceRequirement $Requirements ([string]$entry.fileName) ([string]$entry.sourceType)
+        $requirementId = [string](Get-DataProperty $requirement 'requirementId' '')
+        if ([string]::IsNullOrWhiteSpace($requirementId) -or $occupied.ContainsKey($requirementId)) { continue }
+        $stemTokens = [string]::Join('|', [string[]](Get-SourceNameTokens ([IO.Path]::GetFileNameWithoutExtension([string]$entry.fileName)) $false))
+        $nameTokens = [string]::Join('|', [string[]](Get-SourceNameTokens ([string](Get-DataProperty $requirement 'displayName' '')) $false))
+        [pscustomobject]@{ sourceId = [string]$entry.sourceId; requirementId = $requirementId; sameName = ($stemTokens -eq $nameTokens) }
+    })
+    foreach ($group in @($matched | Group-Object -Property requirementId)) {
+        $candidates = @($group.Group)
+        if ($candidates.Count -gt 1) { $candidates = @($candidates | Where-Object { $_.sameName }) }
+        if ($candidates.Count -eq 1) { $links[[string]$candidates[0].sourceId] = [string]$candidates[0].requirementId }
+    }
+    return $links
+}
+
+function Set-BatchSourceDefaults([string]$Language, [string]$PackId,$Registered, $KnownSourceIds, [bool]$AutoFallback, [string]$SheetSelection) {
+    # 今回新しく登録した原稿にだけ適用する。以前からある原稿の設定は、選び直しても変えない。
+    return Update-StructureLocked $Language {
+        param($st)
+        $targetPack = (Resolve-DocumentPackScope $st $PackId $false).pack
+        $requirements = @(Get-Array (Get-DataProperty (Get-PackEffectiveTemplate $Language $targetPack) 'sourceRequirements' @()))
+        $decisions = [ordered]@{}
+        $newEntries = @(Get-Array $Registered | Where-Object { -not $KnownSourceIds.ContainsKey([string]$_.sourceId) })
+        $requirementLinks = $(if ($AutoFallback) { Get-BatchRequirementLinks $st $targetPack $requirements $newEntries } else { @{} })
+        foreach ($entry in $newEntries) {
+            $entryId = [string]$entry.sourceId
+            $sourceRecord = @(Get-Array (Get-DataProperty $st 'sources' @()) | Where-Object { [string](Get-DataProperty $_ 'sourceId' '') -eq $entryId } | Select-Object -First 1)
+            $workbookRecord = @(Get-Array (Get-DataProperty $st 'workbooks' @()) | Where-Object { [string](Get-DataProperty $_ 'workbookId' '') -eq $entryId } | Select-Object -First 1)
+            if ($sourceRecord.Count -eq 0 -or $workbookRecord.Count -eq 0) { continue }
+            if (-not [string]::IsNullOrWhiteSpace($SheetSelection) -and [string]$entry.sourceType -eq 'excel') {
+                Set-NoteProperty $sourceRecord[0] 'excelSheetSelectionMode' $SheetSelection
+                Set-NoteProperty $workbookRecord[0] 'excelSheetSelectionMode' $SheetSelection
+                if (Test-ConfigHasKey $workbookRecord[0] 'availableVisibleSheets') { Set-ExcelSheetDiagnosis $workbookRecord[0] @(Get-Array (Get-DataProperty $workbookRecord[0] 'availableVisibleSheets' @())) $SheetSelection }
+            }
+            if ($AutoFallback) {
+                $requirement = Find-MatchingSourceRequirement $requirements ([string]$entry.fileName) ([string]$entry.sourceType)
+                $decision = Resolve-BatchDefaultTarget $Language $targetPack $requirement
+                # sources 側の値が保存時に優先されるため、必ず両方に書く。
+                Set-NoteProperty $sourceRecord[0] 'defaultTargetId' ([string]$decision.targetId)
+                Set-NoteProperty $workbookRecord[0] 'defaultTargetId' ([string]$decision.targetId)
+                # 人が選んだ値ではない印。後から必要原稿を割り当てたら、そちらの配置先が優先される。
+                Set-NoteProperty $workbookRecord[0] 'defaultTargetAuto' $true
+                $linkedRequirementId = ''
+                if ($requirementLinks.ContainsKey($entryId)) {
+                    # Update-SourceMetadata で必要原稿を割り当てたときと同じ項目を、同じ値で書く。
+                    $linkedRequirementId = [string]$requirementLinks[$entryId]
+                    $requirementOwner = [string](Get-DataProperty $requirement 'ownerDepartment' '')
+                    $requirementRequired = [bool](Get-DataProperty $requirement 'required' $true)
+                    foreach ($record in @($sourceRecord[0], $workbookRecord[0])) {
+                        Set-NoteProperty $record 'requirementId' $linkedRequirementId
+                        Set-NoteProperty $record 'required' $requirementRequired
+                        if ([string]::IsNullOrWhiteSpace([string](Get-DataProperty $record 'ownerDepartment' ''))) { Set-NoteProperty $record 'ownerDepartment' $requirementOwner }
+                    }
+                }
+                $decisions[$entryId] = [pscustomobject]@{ resolvedBy = [string]$decision.resolvedBy; requirementId = $linkedRequirementId }
+            }
+        }
+        return [pscustomobject]@{ decisions = $decisions }
+    }
+}
+
+function Get-BatchResolvedTargets([string]$Language, [string]$PackId, $Registered, $Decisions) {
+    # 1件も登録できなかったとき（一式が見つからないときなど）は、これまでどおり errors だけを返す。
+    if (@(Get-Array $Registered).Count -eq 0) { return ,([object[]]@()) }
+    $structure = Get-Structure $Language
+    $pack = (Resolve-DocumentPackScope $structure $PackId $true).pack
+    $rows = @()
+    foreach ($entry in @(Get-Array $Registered)) {
+        $entryId = [string]$entry.sourceId
+        $workbook = @(Get-Array $structure.workbooks | Where-Object { [string](Get-DataProperty $_ 'workbookId' '') -eq $entryId } | Select-Object -First 1)
+        if ($workbook.Count -eq 0) { continue }
+        $targetId = Get-NewItemTargetId $structure $Language $workbook[0]
+        $decision = Get-DataProperty $Decisions $entryId $null
+        $rows += [pscustomobject][ordered]@{
+            sourceId = $entryId; relativePath = [string]$entry.relativePath; targetId = $targetId
+            targetName = $(if ($targetId -eq 'unassigned') { '' } else { Get-PackTargetDisplayName $Language $pack $targetId })
+            resolvedBy = $(if ($null -ne $decision) { [string]$decision.resolvedBy } else { 'existing-settings' })
+            requirementId = $(if ($null -ne $decision) { [string]$decision.requirementId } else { [string](Get-DataProperty $workbook[0] 'requirementId' '') })
+        }
+    }
+    return ,([object[]]$rows)
+}
+
+function Start-RenderForResponse([string]$Language, [string[]]$SourceIds) {
+    # 登録や設定変更に続けて変換を始める。変換を始められなくても、済んだ登録・変更は取り消さない。
+    # 別の変換が動いている間は新しい原稿を足せないため、動いているジョブを返して started=false にする。
+    $outcome = [pscustomobject][ordered]@{ started = $false; jobId = ''; job = $null; message = '' }
+    $ids = @($SourceIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    if ($ids.Count -eq 0) { return $outcome }
+    try {
+        $alreadyActive = ($null -ne (Get-ActiveRenderJobStatus $Language))
+        $outcome.job = Start-RenderJob $Language $ids $false ''
+        $outcome.jobId = [string](Get-DataProperty $outcome.job 'jobId' '')
+        $outcome.started = -not $alreadyActive
+        if ($alreadyActive) { $outcome.message = '別のPDF作成が進行中のため、この原稿の変換はまだ始めていません。終わってから、もう一度変換してください。' }
+    } catch {
+        $outcome.message = [string](ConvertTo-HumanFriendlyError $_ 'general').message
+        Write-Warning ('続けての変換を開始できませんでした: ' + $_.Exception.Message)
+    }
+    return $outcome
+}
+
+function Get-RegisteredSourceIdMap([string]$Language) {
+    $map = @{}
+    foreach ($workbook in @(Get-Array (Get-Structure $Language).workbooks)) { $map[[string](Get-DataProperty $workbook 'workbookId' '')] = $true }
+    return $map
 }
 
 function New-PdfSourceObject([string]$RelativePath, [string]$Language, [string]$Category = '', [int]$PageCount = 0) {
@@ -3692,6 +4108,9 @@ function Normalize-ExcelSheetSelection([string]$Selection) {
     $value = ([string]$Selection).Trim().ToLowerInvariant()
     if ([string]::IsNullOrWhiteSpace($value)) { return 'all-visible' }
     if ($value -in @('all-visible','numeric-only')) { return $value }
+    # 画面やAPIの短い綴りも受け付ける。保存する値は従来の2つだけに保つ。
+    if ($value -in @('numeric','numeric_only')) { return 'numeric-only' }
+    if ($value -eq 'all_visible') { return 'all-visible' }
     throw [ArgumentException]::new('Excelシートの対象指定が不正です。all-visible または numeric-only を指定してください。')
 }
 
@@ -4020,7 +4439,8 @@ function Relink-Source([string]$Language, [string]$SourceId, [string]$RelativePa
         Set-NoteProperty $w 'currentExcelHash' $hash
         # 旧ファイルの検知版を指したままにしない。次の走査が新しい版を作る。
         Set-NoteProperty $w 'currentSnapshotId' ''
-        Set-NoteProperty $w 'lastError' ''
+        Clear-SourceRenderFailure $w
+        if ($sourceType -eq 'excel') { Set-ExcelSheetDiagnosis $w (Read-ExcelVisibleSheetNames $full) (Normalize-ExcelSheetSelection ([string](Get-DataProperty $w 'excelSheetSelectionMode' ''))) }
         $sameContent = ($hash -and $renderedHash -and $hash -eq $renderedHash)
         if ($sameContent) {
             # 名前が変わっただけ。変換PDFはそのまま使えるので、作り直しは要らない。
@@ -4045,6 +4465,37 @@ function Relink-Source([string]$Language, [string]$SourceId, [string]$RelativePa
     }
 }
 
+function Read-RegisteredExcelSheetNames([string]$Language, [string]$SourceId) {
+    # 登録済みExcelの、いま保存されている表示シート名。読めないときは $null。
+    try {
+        $record = @(Get-Array (Get-Structure $Language).workbooks | Where-Object { [string](Get-DataProperty $_ 'workbookId' '') -eq $SourceId } | Select-Object -First 1)
+        if ($record.Count -eq 0 -or [string](Get-DataProperty $record[0] 'sourceType' 'excel') -ne 'excel') { return $null }
+        $names = Read-ExcelVisibleSheetNames (Join-Safe ([string](Get-Paths).submissionDir) ([string]$record[0].relativePath))
+        if ($null -eq $names) { return $null }
+        return ,$names
+    } catch { return $null }
+}
+
+function Switch-SourceSheetSelection([string]$Language, $Request) {
+    $id = ([string](Get-DataProperty $Request 'sourceId' (Get-DataProperty $Request 'workbookId' ''))).Trim()
+    if ([string]::IsNullOrWhiteSpace($id)) { throw [ArgumentException]::new('sourceId が必要です。') }
+    $requested = ([string](Get-DataProperty $Request 'excelSheetSelectionMode' '')).Trim()
+    if ([string]::IsNullOrWhiteSpace($requested)) { throw [ArgumentException]::new('excelSheetSelectionMode に numeric または all_visible を指定してください。') }
+    $selection = Normalize-ExcelSheetSelection $requested
+    $structure = Get-Structure $Language
+    $record = @(Get-Array $structure.workbooks | Where-Object { [string](Get-DataProperty $_ 'workbookId' '') -eq $id } | Select-Object -First 1)
+    if ($record.Count -eq 0) { throw [ArgumentException]::new('指定された原稿がこの一覧にありません。画面を再読み込みしてからやり直してください。') }
+    $packId = ([string](Get-DataProperty $Request 'packId' '')).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($packId)) {
+        $scope = Resolve-DocumentPackScope $structure $packId $false
+        if (-not (Test-WorkbookPack $record[0] ([string]$scope.packId))) { throw [ArgumentException]::new('指定された原稿は、この一式には登録されていません。') }
+    }
+    if ([string](Get-DataProperty $record[0] 'sourceType' 'excel') -ne 'excel') { throw [ArgumentException]::new('シートの選び方は、Excel原稿でのみ変更できます。') }
+    [void](Update-SourceMetadata $Language $id ([pscustomobject]@{ excelSheetSelectionMode = $selection; resetRenderFailure = $true }))
+    # 応答の綴りは、呼び出し側が使ったもの（numeric / numeric-only など）に合わせる。
+    return [pscustomobject][ordered]@{ sourceId = $id; excelSheetSelectionMode = $requested.ToLowerInvariant() }
+}
+
 function Update-SourceMetadata([string]$Language, [string]$SourceId, $Patch) {
     $id = ([string]$SourceId).Trim()
     if ([string]::IsNullOrWhiteSpace($id)) { throw '原稿IDが指定されていません。' }
@@ -4059,6 +4510,9 @@ function Update-SourceMetadata([string]$Language, [string]$SourceId, $Patch) {
     $defaultTarget = if ($hasDefaultTarget) { ([string](Get-DataProperty $Patch 'defaultTargetId' '')).Trim().ToLowerInvariant() } else { '' }
     $requirementId = if ($hasRequirement) { ([string](Get-DataProperty $Patch 'requirementId' '')).Trim() } else { '' }
     $sheetSelection = if ($hasSheetSelection) { Normalize-ExcelSheetSelection ([string](Get-DataProperty $Patch 'excelSheetSelectionMode' '')) } else { '' }
+    # 同じ指定のまま変換をやり直すときも、前回の失敗表示を消す（switch-sheet-mode が使う）。
+    $resetRenderFailure = $hasSheetSelection -and [bool](Get-DataProperty $Patch 'resetRenderFailure' $false)
+    $liveSheetNames = if ($hasSheetSelection) { Read-RegisteredExcelSheetNames $Language $id } else { $null }
     return Update-StructureLocked $Language {
         param($structure)
         $source = @(Get-Array (Get-DataProperty $structure 'sources' @()) | Where-Object { [string](Get-DataProperty $_ 'sourceId' '') -eq $id } | Select-Object -First 1)
@@ -4111,7 +4565,11 @@ function Update-SourceMetadata([string]$Language, [string]$SourceId, $Patch) {
         }
         if ($hasDefaultTarget) {
             Set-NoteProperty $current 'defaultTargetId' $defaultTarget
-            if ($workbook.Count -gt 0) { Set-NoteProperty $workbook[0] 'defaultTargetId' $defaultTarget }
+            if ($workbook.Count -gt 0) {
+                Set-NoteProperty $workbook[0] 'defaultTargetId' $defaultTarget
+                # 人が選んだ配置先になったので、必要原稿を割り当てても自動では変えない。
+                if (Test-ConfigHasKey $workbook[0] 'defaultTargetAuto') { Set-NoteProperty $workbook[0] 'defaultTargetAuto' $false }
+            }
         }
         if ($hasRequirement) {
             Set-NoteProperty $current 'requirementId' $requirementId
@@ -4131,6 +4589,13 @@ function Update-SourceMetadata([string]$Language, [string]$SourceId, $Patch) {
                     $requirementTarget = [string](Get-DataProperty $requirement 'defaultTargetId' 'unassigned')
                     Set-NoteProperty $current 'defaultTargetId' $requirementTarget
                     if ($workbook.Count -gt 0) { Set-NoteProperty $workbook[0] 'defaultTargetId' $requirementTarget }
+                } elseif (-not $hasDefaultTarget -and $workbook.Count -gt 0 -and [bool](Get-DataProperty $workbook[0] 'defaultTargetAuto' $false)) {
+                    # 一括取り込みが仮に決めた配置先は、必要原稿に指定があればそちらへ合わせる。
+                    $requirementTarget = [string](Get-DataProperty $requirement 'defaultTargetId' 'unassigned')
+                    if ($requirementTarget -ne 'unassigned') {
+                        Set-NoteProperty $current 'defaultTargetId' $requirementTarget
+                        Set-NoteProperty $workbook[0] 'defaultTargetId' $requirementTarget
+                    }
                 }
             }
         }
@@ -4142,8 +4607,18 @@ function Update-SourceMetadata([string]$Language, [string]$SourceId, $Patch) {
             foreach ($page in @(Get-Array (Get-DataProperty $structure 'pages' @()) | Where-Object { [string](Get-DataProperty $_ 'workbookId' '') -eq $id })) {
                 if (-not [string]::IsNullOrWhiteSpace([string](Get-DataProperty $page 'contentPdf' ''))) { Set-NoteProperty $page 'status' 'stale' }
             }
-            if ($workbook.Count -gt 0) { Set-NoteProperty $workbook[0] 'status' (Get-SourceUpdatedStatus $workbook[0]) }
+            if ($workbook.Count -gt 0) {
+                Set-NoteProperty $workbook[0] 'status' (Get-SourceUpdatedStatus $workbook[0])
+                Clear-SourceRenderFailure $workbook[0]
+            }
             Mark-VolumeNeedsRebuild $structure $Language ([string](Get-DataProperty $current 'packId' '')) $affectedVolumes 'sheet-selection-mode' 'ExcelシートのPDF化対象を変更しました'
+        } elseif ($resetRenderFailure -and $workbook.Count -gt 0 -and [string](Get-DataProperty $workbook[0] 'status' '') -eq 'render-error') {
+            Set-NoteProperty $workbook[0] 'status' (Get-SourceUpdatedStatus $workbook[0])
+            Clear-SourceRenderFailure $workbook[0]
+        }
+        if ($hasSheetSelection -and $workbook.Count -gt 0) {
+            if ($null -ne $liveSheetNames) { Set-ExcelSheetDiagnosis $workbook[0] $liveSheetNames $sheetSelection }
+            elseif (@(Get-Array (Get-DataProperty $workbook[0] 'availableVisibleSheets' @())).Count -gt 0) { Set-ExcelSheetDiagnosis $workbook[0] @(Get-Array $workbook[0].availableVisibleSheets) $sheetSelection }
         }
         return [pscustomobject][ordered]@{
             sourceId = $id
@@ -4247,11 +4722,11 @@ function Insert-PageInSheetOrder($Structure, $NewPage, [string]$Volume, [string]
     foreach ($wb in @(Get-Array $Structure.workbooks)) { $workbookMap[[string](Get-DataProperty $wb 'workbookId' '')] = $wb }
     $newRank = Get-NumericSheetSortRank $NewPage $workbookMap
     $newIsNumeric = $newRank.rank -eq 0
-    $numericExisting = @($existing | Where-Object { (Get-NumericSheetSortRank $_ $workbookMap).rank -eq 0 })
-    $numericSorted = @(Sort-PagesByNumericDefault $numericExisting $workbookMap)
     $ordered = New-Object System.Collections.Generic.List[object]
     $insertedAtEnd = $false
     if ($newIsNumeric) {
+        $numericExisting = @($existing | Where-Object { (Get-NumericSheetSortRank $_ $workbookMap).rank -eq 0 })
+        $numericSorted = @(Sort-PagesByNumericDefault $numericExisting $workbookMap)
         # A cover/Word/PDF page is an anchor. Replace only existing numeric
         # slots with the sorted numeric sequence; if the new page creates one
         # extra numeric item, put it directly after the last numeric slot (or
@@ -4272,7 +4747,9 @@ function Insert-PageInSheetOrder($Structure, $NewPage, [string]$Volume, [string]
                 } else { [void]$ordered.Add($p) }
             }
             if ($numericIndex -lt $sortedWithNew.Count) {
-                $ordered.Insert($lastNumericSlot + 1, $sortedWithNew[$numericIndex])
+                # 数字シートが無かったときに -1 + 1 = 0 で先頭へ入り、表紙のWordやPDFが数字シートの後ろに回っていた。
+                $slot = if ($lastNumericSlot -lt 0) { $ordered.Count } else { $lastNumericSlot + 1 }
+                $ordered.Insert($slot, $sortedWithNew[$numericIndex])
             }
             $insertedAtEnd = ($numericExisting.Count -eq 0)
         }
@@ -4286,15 +4763,22 @@ function Insert-PageInSheetOrder($Structure, $NewPage, [string]$Volume, [string]
             [void]$ordered.Add($NewPage); $insertedAtEnd = $true
         } else {
             $newWorkbook = if ($workbookMap.ContainsKey([string](Get-DataProperty $NewPage 'workbookId' ''))) { $workbookMap[[string](Get-DataProperty $NewPage 'workbookId' '')] } else { $null }
-            $newFileOrder = Get-FileOrderNumber ([string](Get-DataProperty $newWorkbook 'fileName' ''))
-            $newFileName = [string](Get-DataProperty $newWorkbook 'fileName' '')
+            $newFileKey = Get-FileNameOrderKey ([string](Get-DataProperty $newWorkbook 'fileName' ''))
             $newSheetIndex = Get-PageSheetIndex $NewPage
             $at = $existing.Count
+            # ファイルどうしの前後は原稿ごとに1回だけ比べる。ページの数だけ比べ直すと、長いPDFの取り込みが遅くなる。
+            $fileCompare = @{}
             for ($i=0; $i -lt $existing.Count; $i++) {
-                $p = $existing[$i]; $wb = if ($workbookMap.ContainsKey([string](Get-DataProperty $p 'workbookId' ''))) { $workbookMap[[string](Get-DataProperty $p 'workbookId' '')] } else { $null }
-                $compare = Get-FileOrderNumber ([string](Get-DataProperty $wb 'fileName' '')) - $newFileOrder
-                if ($compare -eq 0) { $compare = [StringComparer]::OrdinalIgnoreCase.Compare([string](Get-DataProperty $wb 'fileName' ''), $newFileName) }
-                if ($compare -eq 0) { $compare = (Get-PageSheetIndex $p) - $newSheetIndex }
+                $p = $existing[$i]; $ownerId = [string]$p.workbookId
+                if (-not $fileCompare.ContainsKey($ownerId)) {
+                    $fileCompare[$ownerId] = [string]::CompareOrdinal((Get-FileNameOrderKey ([string](Get-DataProperty $workbookMap[$ownerId] 'fileName' ''))), $newFileKey)
+                }
+                $compare = $fileCompare[$ownerId]
+                if ($compare -eq 0) {
+                    $position = $p.sheetIndex
+                    if ($position -isnot [int] -or $position -le 0) { $position = Get-PageSheetIndex $p }
+                    $compare = $position - $newSheetIndex
+                }
                 if ($compare -eq 0) { $compare = [StringComparer]::Ordinal.Compare((Resolve-PageId $p), (Resolve-PageId $NewPage)) }
                 if ($compare -gt 0) { $at = $i; break }
             }
@@ -4304,6 +4788,109 @@ function Insert-PageInSheetOrder($Structure, $NewPage, [string]$Volume, [string]
     for ($i=0; $i -lt $ordered.Count; $i++) { Set-NoteProperty $ordered[$i] 'order' (($i+1)*10) }
     return [ordered]@{ insertedAtEnd=$insertedAtEnd; pages=$ordered.ToArray() }
 }
+
+# 新しいページを差し込んだあとの並びを返す（記録は書き換えない）。規則は Insert-PageInSheetOrder と同じ。
+# 半角数字シートは数字シートの並びへ数字の順に入れる（数字シートが無いか、順番を手で変えてあれば、数字の順で末尾）。
+# それ以外はファイル名の順（Get-FileNameOrderKey）・原稿の中の順に入れる（手で並べた出力先では、その順で末尾）。
+function Join-PagesInSheetOrder($Lane, $NewPages, $WorkbookMap) {
+    $ordered = New-Object System.Collections.Generic.List[object]
+    foreach ($page in @($Lane)) { [void]$ordered.Add($page) }
+    $numericNew = @(); $otherNew = @()
+    foreach ($page in @($NewPages)) { if ((Get-NumericSheetSortRank $page $WorkbookMap).rank -eq 0) { $numericNew += $page } else { $otherNew += $page } }
+
+    if ($numericNew.Count -gt 0) {
+        $numericNew = @(Sort-PagesByNumericDefault $numericNew $WorkbookMap)
+        $numericLane = @($ordered.ToArray() | Where-Object { (Get-NumericSheetSortRank $_ $WorkbookMap).rank -eq 0 })
+        $numericSorted = @(Sort-PagesByNumericDefault $numericLane $WorkbookMap)
+        $isInNumberOrder = (@($numericLane | ForEach-Object { Resolve-PageId $_ }) -join "`n") -ceq (@($numericSorted | ForEach-Object { Resolve-PageId $_ }) -join "`n")
+        $slot = if ($isInNumberOrder -and $numericLane.Count -gt 0) { $ordered.IndexOf($numericLane[-1]) + 1 } else { $ordered.Count }
+        $ordered.InsertRange($slot, [object[]]$numericNew)
+        if ($isInNumberOrder) {
+            $resorted = [object[]]@(Sort-NumericPagesWithinAnchors $ordered.ToArray() $WorkbookMap)
+            $ordered.Clear(); $ordered.AddRange($resorted)
+        }
+    }
+    if ($otherNew.Count -eq 0) { return $ordered.ToArray() }
+
+    $sortKey = {
+        param($page)
+        $fileKey = Get-FileNameOrderKey ([string](Get-DataProperty $WorkbookMap[[string](Get-DataProperty $page 'workbookId' '')] 'fileName' ''))
+        return ("{0}`t{1:D10}`t{2}" -f $fileKey, [int](Get-PageSheetIndex $page), (Resolve-PageId $page))
+    }
+    $incoming = [object[]]$otherNew
+    $incomingKeys = [string[]]@($incoming | ForEach-Object { & $sortKey $_ })
+    # 型を明示する。明示しないと PowerShell が $incoming の写しを並べ替え、ページの順番が変わらない。
+    [Array]::Sort([Array]$incomingKeys, [Array]$incoming, [Collections.IComparer][StringComparer]::Ordinal)
+    if (@(@($Lane) | Where-Object { [bool](Get-DataProperty $_ 'orderManual' $false) }).Count -gt 0) {
+        $ordered.AddRange($incoming)
+        return $ordered.ToArray()
+    }
+    $merged = New-Object System.Collections.Generic.List[object]
+    $next = 0
+    foreach ($page in $ordered) {
+        if ($next -lt $incoming.Count) {
+            $pageKey = & $sortKey $page
+            while ($next -lt $incoming.Count -and [string]::CompareOrdinal($incomingKeys[$next], $pageKey) -lt 0) { [void]$merged.Add($incoming[$next]); $next++ }
+        }
+        [void]$merged.Add($page)
+    }
+    for (; $next -lt $incoming.Count; $next++) { [void]$merged.Add($incoming[$next]) }
+    return $merged.ToArray()
+}
+
+# 複数のページを、まとめて1回で出力先へ差し込む。Insert-PageInSheetOrder を1ページずつ呼ぶと、そのたびに
+# レーン全体を数え直すので、ページの多いPDFでは十数秒かかり、その間は画面も止まる。
+# 移すページを利用者が手で並べてあったとき（見えている順が自動の順と違うとき）は、見えている順のまま末尾へ足す。
+function Add-PagesInSheetOrder($Structure, $NewPages, [string]$Volume, [string]$Category) {
+    $workbookMap = @{}
+    foreach ($wb in @(Get-Array $Structure.workbooks)) { $workbookMap[[string](Get-DataProperty $wb 'workbookId' '')] = $wb }
+    $lane = @(Renumber-VolumeOrder $Structure $Volume $Category)
+    $arrangedByHand = $false
+    if (@(@($NewPages) | Where-Object { [bool](Get-DataProperty $_ 'orderManual' $false) }).Count -gt 0) {
+        $automatic = @(Join-PagesInSheetOrder @() $NewPages $workbookMap)
+        $arrangedByHand = (@($automatic | ForEach-Object { Resolve-PageId $_ }) -join "`n") -cne (@(@($NewPages) | ForEach-Object { Resolve-PageId $_ }) -join "`n")
+    }
+    if ($arrangedByHand) { $ordered = @($lane) + @($NewPages) } else { $ordered = @(Join-PagesInSheetOrder $lane $NewPages $workbookMap) }
+    for ($i = 0; $i -lt $ordered.Count; $i++) { Set-NoteProperty $ordered[$i] 'order' (($i + 1) * 10) }
+}
+
+# 「わざと外したページ」の印が無い版で作ったデータに、一度だけ印を付ける。
+# 出力先が決まったまま無効になっているページと、過去の復元ポイントでは出力先にあった
+# のに今は未振り分けのページを「外したもの」とみなす。判断できないページを外した扱いに
+# しておけば、一括配置が利用者の判断を取り消すことはない。戻り値は印を付けた件数。
+function Initialize-PageExclusionFlags([string]$Language, $Structure) {
+    $unmarked = @(Get-Array $Structure.pages | Where-Object { -not (Test-ConfigHasKey $_ 'excludedByUser') })
+    if ($unmarked.Count -eq 0) { return 0 }
+    $packByWorkbook = @{}
+    foreach ($wb in @(Get-Array $Structure.workbooks)) { $packByWorkbook[[string](Get-DataProperty $wb 'workbookId' '')] = Get-WorkbookPackId $wb }
+    $placedBefore = @{}; $scannedPacks = @{}
+    foreach ($page in $unmarked) {
+        if ([string](Get-DataProperty $page 'volume' 'none') -ne 'none') { continue }
+        $packId = [string](Get-DataProperty $packByWorkbook ([string](Get-DataProperty $page 'workbookId' '')) '')
+        if ([string]::IsNullOrWhiteSpace($packId) -or $scannedPacks.ContainsKey($packId)) { continue }
+        $scannedPacks[$packId] = $true
+        try {
+            $historyDir = Get-LayoutHistoryDir $Language ([string](Get-LayoutScopeInfo $Structure $packId $true).storageId)
+            if (-not (Test-Path -LiteralPath $historyDir)) { continue }
+            foreach ($file in @(Get-ChildItem -LiteralPath $historyDir -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
+                $snapshot = $null
+                try { $snapshot = Read-JsonFile $file.FullName $null } catch { }
+                foreach ($entry in @(Get-Array (Get-DataProperty $snapshot 'pages' @()))) {
+                    $storedVolume = [string](Get-DataProperty $entry 'volume' 'none')
+                    if ($storedVolume -ne '' -and $storedVolume -ne 'none') { $placedBefore[[string](Get-DataProperty $entry 'pageId' '')] = $true }
+                }
+            }
+        } catch { }
+    }
+    foreach ($page in $unmarked) {
+        $volume = [string](Get-DataProperty $page 'volume' 'none')
+        $disabled = ((Get-DataProperty $page 'enabled' $true) -eq $false)
+        $excluded = $(if ($volume -ne 'none') { $disabled } else { $placedBefore.ContainsKey((Resolve-PageId $page)) })
+        Set-NoteProperty $page 'excludedByUser' ([bool]$excluded)
+    }
+    return $unmarked.Count
+}
+
 function Initialize-Or-MigrateStructure([string]$Language, [string]$DataDir = '') {
     $workspace = Get-WorkspacePath $Language $DataDir
     $lockPath = Join-Path $workspace 'locks\structure.lock'
@@ -4324,7 +4911,9 @@ function Initialize-Or-MigrateStructure([string]$Language, [string]$DataDir = ''
             try { $sameWorkspace = ([IO.Path]::GetFullPath((Get-WorkspacePath $Language)) -eq [IO.Path]::GetFullPath($workspace)) } catch { $sameWorkspace = $false }
             if ($sameWorkspace) {
                 $residue = @(Remove-SheetSelectionResiduePages $Language $structure)
-                if ($residue.Count -gt 0) {
+                $markedPageCount = 0
+                try { $markedPageCount = [int](Initialize-PageExclusionFlags $Language $structure) } catch { $markedPageCount = 0 }
+                if ($residue.Count -gt 0 -or $markedPageCount -gt 0) {
                     Write-StructureUnlocked $Language $structure $DataDir
                     $Script:StructureReadCache.Clear()
                     return [ordered]@{ created=$false; migrated=$false; removedSheetSelectionResiduePageCount=$residue.Count }
@@ -4405,12 +4994,12 @@ function Update-DefaultNumberingPerVolume([string]$Language, $Structure, [string
     return $changed
 }
 
-function ConvertTo-UserRenderError([string]$Message) {
+function ConvertTo-UserRenderError([string]$Message, [bool]$IsExcelSource = $true) {
     $text = [string]$Message
     $rawTail = if ($text.Length -gt 250) { ' (元のエラー: ' + $text.Substring(0, 250) + '…)' } else { ' (元のエラー: ' + $text + ')' }
     # 監視プロセスが Excel を終了させていたら、以降のCOM呼び出しはすべてRPCの失敗として
     # 返る。開く・閉じる・一括書き出しなど、どこで踏んでも原因は同じなので最初に判定する。
-    if (Test-ExcelRenderWatchdogFired) {
+    if ($IsExcelSource -and (Test-ExcelRenderWatchdogFired)) {
         return 'Excelでの変換が進まなくなったため中止しました。Excelの画面に確認のダイアログが出ていないか確かめてから、もう一度お試しください。原稿が大きい場合は、シート数を減らすか分割すると通ることがあります。'
     }
     if ($text -match 'WORD_TIMEOUT') { return 'Word原稿のPDF変換が時間内に完了しませんでした。Wordの確認画面が開いていないか、文書が破損していないか確認してください。前回成功した変換PDFは保持されています。' }
@@ -4432,6 +5021,151 @@ function ConvertTo-UserRenderError([string]$Message) {
     if ($text -match 'PDFを作成できません|PDFが作成されません|空のPDF|0 bytes') { return ('ExcelからPDFが出力されませんでした。印刷範囲とシート設定を確認してください。' + $rawTail) }
     if ($text.Length -gt 120) { return $text.Substring(0, 120) + '…' }
     return $text
+}
+
+# ---- エラーを「原因＋次の一手」の日本語にする -----------------------------------
+# 画面の主メッセージに、例外の型名・HRESULT・英語のスタックトレースを出さない。生の情報は
+# 捨てずに technicalDetail に入れ、ログと詳細表示の側で読めるようにする。
+function Test-TechnicalErrorText([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $true }
+    if ($Text -match 'Exception|HRESULT|0x[0-9A-Fa-f]{6,}|(?:型|type) "System\.|個の引数を指定して|呼び出し中に例外|argument\(s\)|exit=|元のエラー:|WORD_[A-Z]|POWERPOINT_[A-Z]|null 値の|コマンドレット|このオブジェクトにプロパティ') { return $true }
+    return ($Text -notmatch '[぀-ヿ㐀-鿿]')
+}
+
+function Format-SheetNameList($SheetNames, [int]$Limit = 10) {
+    $names = @(Get-Array $SheetNames | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+    if ($names.Count -eq 0) { return '' }
+    $text = [string]::Join('、', [string[]]@($names | Select-Object -First $Limit))
+    if ($names.Count -gt $Limit) { $text += (' ほか{0}枚' -f ($names.Count - $Limit)) }
+    return $text
+}
+
+$Script:IncludeAllSheetsHint = '「表示中の全シートを含める」に切り替えると取り込めます。'
+function Format-NoNumericSheetsCause([string]$Subject, $SheetNames) {
+    # 変換の失敗と作成前の点検で、同じ文面にする。
+    $found = Format-SheetNameList $SheetNames
+    return "${Subject}に半角数字名のシート（1, 2 など）が見つかりませんでした" + $(if ($found) { "（見つかったシート：${found}）" } else { '' }) + '。'
+}
+
+function ConvertTo-HumanFriendlyError($ErrorInput, [string]$Context = 'general', [string]$FileName = '', $SheetNames = @(), [string]$Detail = '') {
+    # $Context: render=原稿の変換 / output=提出用PDFの作成 / register=原稿の登録 / general=その他
+    $raw = ''
+    if ($ErrorInput -is [System.Management.Automation.ErrorRecord]) {
+        $raw = [string]$ErrorInput.Exception.Message
+        if ([string]::IsNullOrWhiteSpace($Detail)) { $Detail = Get-ErrorDetail $ErrorInput }
+    } elseif ($ErrorInput -is [Exception]) {
+        $raw = [string]$ErrorInput.Message
+        if ([string]::IsNullOrWhiteSpace($Detail)) { $Detail = $ErrorInput.ToString() }
+    } else { $raw = [string]$ErrorInput }
+    $win32 = Get-FailureWin32Code $ErrorInput $Detail
+    $subject = $(if (-not [string]::IsNullOrWhiteSpace($FileName)) { "「${FileName}」" } elseif ($Context -eq 'general') { 'ファイル' } else { '原稿ファイル' })
+    $extension = ''
+    try { $extension = [IO.Path]::GetExtension([string]$FileName).ToLowerInvariant() } catch { }
+    # Excelを途中で止めた印は、同じジョブの中では残り続ける。WordやPDFの失敗までExcelのせいにしない。
+    $isExcelSource = $extension -notin @('.docx', '.pptx', '.pdf')
+    $office = $(if ($extension -eq '.docx' -or $raw -match 'WORD_') { 'Word' } elseif ($extension -eq '.pptx' -or $raw -match 'POWERPOINT_') { 'PowerPoint' } else { 'Excel' })
+    # 原因コードが分かるときは文面よりコードを信じる（読み取り専用を「開いている」と言わない）。
+    $inUse = ($win32 -in @(32, 33)) -or ($win32 -ne 5 -and $raw -match '別のプロセスで使用されている|別のプロセスが使用中|別のアプリで使用中|being used by another process|開かれているため上書き|排他モードで開かれている|誰かが保存中')
+    $code = ''; $message = ''
+
+    if ($Context -eq 'general' -and $win32 -notin @(5, 32, 33, 39, 112) -and -not (Test-TechnicalErrorText $raw)) {
+        # もともと画面向けに書かれた文面は、言い換えずにそのまま返す。
+        $code = 'failed'; $message = $raw.Trim()
+    } elseif ($raw -match '半角数字だけの表示シートがありません') {
+        $code = 'no-numeric-sheets'
+        $message = (Format-NoNumericSheetsCause $subject $SheetNames) + $Script:IncludeAllSheetsHint
+    } elseif ($Context -eq 'render' -and $isExcelSource -and (Test-ExcelRenderWatchdogFired)) {
+        $code = 'timeout'; $message = ConvertTo-UserRenderError $raw
+    } elseif ($Context -eq 'output' -and ($inUse -or $win32 -in @(80, 183) -or $raw -match '既に存在するファイル(を作成|の作成)|when that file already exists')) {
+        # Move-Item -Force は、上書き先を消せないと「使用中」ではなく「既に存在する」を返す。
+        # 上書きを前提にした出力では、どちらも「開いたままのPDFがある」という同じ原因になる。
+        $code = 'output-locked'
+        $message = '出力先のPDFが閲覧ソフト（EdgeやAcrobatなど）で開かれているため上書き保存できません。PDFを閉じてからもう一度「作成」を押してください。'
+    } elseif ($inUse) {
+        $code = 'file-locked'
+        $message = "${subject}" + $(if ($Context -eq 'general') { 'が別のアプリで使用中のため処理できませんでした。' } else { 'は別のアプリで使用中のため読み取れません。' }) + 'ファイルを閉じてから再度お試しください。'
+    } elseif ($win32 -in @(39, 112) -or $raw -match '空き領域がありません|not enough space on the disk') {
+        $code = 'disk-full'
+        $message = '保存先のディスクの空き容量が足りません。不要なファイルを整理してから、もう一度お試しください。'
+    } elseif ($win32 -eq 5 -or $raw -match 'アクセスが拒否|Access to the path|Access is denied|UnauthorizedAccess') {
+        $code = 'access-denied'
+        $message = $(if ($Context -eq 'output') { '保存先のフォルダーまたはPDFに書き込めませんでした。フォルダーのアクセス権と、PDFが読み取り専用になっていないかを確認してから、もう一度「作成」を押してください。' }
+            else { "${subject}を読み書きする権限がありません。ファイルのアクセス権と、読み取り専用になっていないかを確認してから、もう一度お試しください。" })
+    } elseif ($raw -match 'パスワード保護されたPDF|InvalidPasswordException|Cannot decrypt PDF|PDF.*(encrypted|password)') {
+        $code = 'encrypted-pdf'
+        $message = "${subject}はパスワードで保護されたPDFのため取り込めません。保護を解除したPDFを保存し直してから、もう一度お試しください。"
+    } elseif ($raw -match 'Java Runtimeが見つかりません') {
+        $code = 'java-missing'
+        $message = 'PDFの処理に必要な部品（Java）がアプリのフォルダーに見当たりません。ReportBinderのフォルダー一式を配布元からコピーし直してください。'
+    } elseif ($raw -match 'OutOfMemoryError|Java heap space|GC overhead limit') {
+        $code = 'out-of-memory'
+        $message = $(if ($Context -eq 'output') { 'ページ数や容量が大きく、PDFの作成に必要なメモリが足りませんでした。ほかのアプリを閉じるか、出力先を分けてページ数を減らしてから、もう一度「作成」を押してください。' }
+            else { "${subject}が大きく、変換に必要なメモリが足りませんでした。ほかのアプリを閉じるか、原稿を分割してから、もう一度お試しください。" })
+    } elseif ($raw -match 'PDFBox組版に失敗') {
+        $code = 'compose-failed'
+        $message = '変換済みのページをまとめて提出用PDFにする処理に失敗しました。原稿をもう一度PDFに変換してから、「作成」を押し直してください。'
+    } elseif ($raw -match 'PDFを安全に読み込めませんでした|PDFのファイル形式を確認できません') {
+        $code = 'open-failed'
+        $message = $(if ($raw -match '^PDFのファイル形式を確認できません') { $raw.Trim() }
+            else { "${subject}をPDFとして読み込めませんでした。PDF閲覧ソフトで開けるか確認し、破損しているときは作り直してから、もう一度お試しください。" })
+    } elseif ($raw -match 'NOT_AVAILABLE|80040154|クラスが登録されていません|Class not registered|ActiveX component can.t create object') {
+        $code = 'office-not-available'
+        $message = "Microsoft ${office}を起動できませんでした。このPCにデスクトップ版${office}がインストールされ、通常どおり起動できることを確認してください。"
+    } elseif ($Context -eq 'render') {
+        $code = $(if ($raw -match 'WORD_TIMEOUT|POWERPOINT_TIMEOUT|時間内に|以内に終わりませんでした') { 'timeout' }
+            elseif ($raw -match 'WORD_OPEN_FAILED|POWERPOINT_OPEN_FAILED|Open プロパティを取得できません|Unable to get the Open property') { 'open-failed' }
+            elseif ($raw -match 'PDF化対象のシート|PDF化対象の表示シート') { 'no-visible-sheets' }
+            elseif ($raw -match '提出ファイルが見つかりません|(?<!登録済み(?:PDF|Word|PowerPoint)?)原稿が見つかりません|原稿ファイルが見つかりません') { 'source-missing' }
+            else { 'render-failed' })
+        if ($code -eq 'source-missing') { $message = "${subject}が見つかりません。移動または名前変更された場合は「付け替え」を行ってください。" }
+        elseif ((Test-TechnicalErrorText $raw) -or $code -eq 'no-visible-sheets') {
+            $converted = [string](ConvertTo-UserRenderError $raw $isExcelSource)
+            $message = ([regex]::Replace($converted, '\s*\(元のエラー: [\s\S]*$', '')).Trim()
+            # 原因だけで終わる文には、次に何をすればよいかを足す。
+            if ($message -match 'できませんでした。$') { $message += "原稿を${office}で開けるか確認し、上書き保存してから、もう一度変換してください。" }
+            if (Test-TechnicalErrorText $message) { $message = "${subject}をPDFに変換できませんでした。原稿を開けるか確認し、上書き保存してから、もう一度変換してください。" }
+        } else { $message = $raw.Trim() }
+    }
+    if ([string]::IsNullOrWhiteSpace($message)) {
+        if (-not (Test-TechnicalErrorText $raw)) { $message = $raw.Trim() }
+        elseif ($Context -eq 'output') { $message = '提出用PDFを作成できませんでした。もう一度「作成」を押しても直らないときは、詳細の内容を管理者へ伝えてください。' }
+        elseif ($Context -eq 'register') { $message = "${subject}を登録できませんでした。ファイルを開けるか確認してから、もう一度お試しください。" }
+        else { $message = '処理を完了できませんでした。もう一度お試しください。直らないときは、詳細の内容を管理者へ伝えてください。' }
+    }
+    if ([string]::IsNullOrWhiteSpace($code)) { $code = $(if ($Context -eq 'general') { 'failed' } else { "$Context-failed" }) }
+    return [pscustomobject][ordered]@{
+        code = $code; message = $message
+        technicalDetail = $(if ([string]::IsNullOrWhiteSpace($Detail)) { $raw } else { $Detail })
+    }
+}
+
+# Render-Workbook が数えたシートの内訳。失敗は catch の外側で記録されるため、原因の説明に
+# 使うシート名をここで受け渡す（変換は共通ロックで直列化されている）。
+$Script:LastExcelSheetDiagnosis = $null
+
+function Get-SourceRenderFailure([string]$Language, [string]$SourceId, [string]$Message, [string]$Detail = '') {
+    # 原稿の記録・ジョブの結果・画面が同じ文面になるよう、変換の失敗は必ずここを通す。
+    $fileName = ''; $sheetNames = @(); $emptySource = $false
+    try {
+        $record = @(Get-Array (Get-Structure $Language).workbooks | Where-Object { [string]$_.workbookId -eq $SourceId } | Select-Object -First 1)
+        if ($record.Count -gt 0) {
+            $fileName = [string](Get-DataProperty $record[0] 'fileName' '')
+            $sheetNames = @(Get-Array (Get-DataProperty $record[0] 'availableVisibleSheets' @()))
+            $sourceFile = [IO.FileInfo]::new((Join-Path ([string](Get-Paths).submissionDir) ([string](Get-DataProperty $record[0] 'relativePath' $fileName))))
+            $emptySource = ($sourceFile.Exists -and $sourceFile.Length -eq 0)
+        }
+    } catch { }
+    if ($emptySource) {
+        # 中身の無いファイルは「開けない」「シートが無い」など形式ごとに違う症状で失敗する。
+        return [pscustomobject][ordered]@{
+            code = 'empty-file'
+            message = "「${fileName}」は中身が空（0バイト）のため取り込めません。元のファイルを保存し直してから、もう一度お試しください。"
+            technicalDetail = $(if ([string]::IsNullOrWhiteSpace($Detail)) { $Message } else { $Detail })
+        }
+    }
+    $inspected = $Script:LastExcelSheetDiagnosis
+    if ($null -ne $inspected -and [string]$inspected.workbookId -eq $SourceId) { $sheetNames = @($inspected.visibleSheets) }
+    return (ConvertTo-HumanFriendlyError $Message 'render' $fileName $sheetNames $Detail)
 }
 
 function Get-SheetNameListFromInspection($Sheets) {
@@ -4717,7 +5451,7 @@ function Update-WorkbookPagesFromInspection([string]$Language, $Structure, $Work
             titleSource='A1'; detectedTitle=$title; title=$title
             volume=$newVolume; order=0; orderManual=$false
             numberingMode='visible'; numberingManual=$false; numberingDefault='first-page-none'
-            enabled=($newVolume -ne 'none'); contentPdf=$null; status='not-rendered'; warnings=@(); sheetSelectionExcluded=$false; updatedAt=New-NowIso
+            enabled=($newVolume -ne 'none'); excludedByUser=$false; contentPdf=$null; status='not-rendered'; warnings=@(); sheetSelectionExcluded=$false; updatedAt=New-NowIso
         }
         $insert = Insert-PageInSheetOrder $Structure $page $newVolume $packId
         $Structure.pages = @(Get-Array $Structure.pages) + @($page)
@@ -5537,6 +6271,8 @@ function Register-Workbook([string]$Language, [string]$RelativePath, [string]$Ca
     $full=Join-Safe ([string]$paths.submissionDir) $RelativePath
     if (-not (Test-Path -LiteralPath $full)) { throw "提出ファイルが見つかりません: $RelativePath" }
     $candidate=New-WorkbookObject $RelativePath $Language $cat
+    # 変換を待たずに「どのシートが対象になるか」を示せるよう、登録時にブックの中身だけを読む。
+    $visibleSheetNames = Read-ExcelVisibleSheetNames $full
     $resolvedPackId = if ([string]::IsNullOrWhiteSpace($PackId)) { Get-BuiltinPackId $cat } else { ([string]$PackId).Trim() }
     if ([string]::IsNullOrWhiteSpace((Get-CategoryFromBuiltinPackId $resolvedPackId))) { Set-NoteProperty $candidate 'workbookId' ("$resolvedPackId-$([string]$candidate.workbookId)") }
     Set-NoteProperty $candidate 'packId' $resolvedPackId
@@ -5549,11 +6285,12 @@ function Register-Workbook([string]$Language, [string]$RelativePath, [string]$Ca
         if ($existing.Count -gt 0) {
             $old=$existing[0]
             Set-NoteProperty $candidate 'workbookId' ([string]$old.workbookId)
-            foreach ($name in @('lastRenderedVersionId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderedSheetSelectionMode','excelSheetSelectionMode','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash')) {
+            foreach ($name in @('lastRenderedVersionId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderedSheetSelectionMode','excelSheetSelectionMode','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','lastRenderErrorCode','lastRenderHumanError','defaultTargetAuto','matchedSheetCount','excludedVisibleSheets','availableVisibleSheets')) {
                 Set-NoteProperty $candidate $name (Get-DataProperty $old $name $null)
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$candidate.lastRenderedExcelHash)) { Set-NoteProperty $candidate 'status' $(if ($candidate.currentExcelHash -ne $candidate.lastRenderedExcelHash) {'excel-updated'} else {[string]$old.status}) }
         }
+        Set-ExcelSheetDiagnosis $candidate $visibleSheetNames (Normalize-ExcelSheetSelection ([string](Get-DataProperty $candidate 'excelSheetSelectionMode' '')))
         $structure.workbooks=@(Get-Array $structure.workbooks | Where-Object { [string]$_.workbookId -ne [string]$candidate.workbookId }) + @($candidate)
         return [ordered]@{ workbook=$candidate; sheets=@(); registered=$true; inspected=$false }
     }
@@ -5584,7 +6321,7 @@ function Register-PdfSource([string]$Language, [string]$RelativePath, [string]$C
         if ($existing.Count -gt 0) {
             $old = $existing[0]
             Set-NoteProperty $candidate 'workbookId' ([string]$old.workbookId)
-            foreach ($name in @('lastRenderedVersionId','lastRenderedSnapshotId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','ownerDepartment','required','defaultTargetId','requirementId')) {
+            foreach ($name in @('lastRenderedVersionId','lastRenderedSnapshotId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','lastRenderErrorCode','lastRenderHumanError','defaultTargetAuto','ownerDepartment','required','defaultTargetId','requirementId')) {
                 Set-NoteProperty $candidate $name (Get-DataProperty $old $name $null)
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$candidate.lastRenderedExcelHash)) {
@@ -5616,7 +6353,7 @@ function Register-WordSource([string]$Language, [string]$RelativePath, [string]$
         if ($existing.Count -gt 0) {
             $old = $existing[0]
             Set-NoteProperty $candidate 'workbookId' ([string]$old.workbookId)
-            foreach ($name in @('lastRenderedVersionId','lastRenderedSnapshotId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','ownerDepartment','required','defaultTargetId','requirementId','sourcePageCount')) {
+            foreach ($name in @('lastRenderedVersionId','lastRenderedSnapshotId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','lastRenderErrorCode','lastRenderHumanError','defaultTargetAuto','ownerDepartment','required','defaultTargetId','requirementId','sourcePageCount')) {
                 Set-NoteProperty $candidate $name (Get-DataProperty $old $name $null)
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$candidate.lastRenderedExcelHash)) {
@@ -5748,7 +6485,7 @@ function Render-WordSource([string]$Language, [string]$SourceId, [scriptblock]$P
                 Set-NoteProperty $w 'lastRenderedVersionId' $versionId; Set-NoteProperty $w 'lastRenderedSnapshotId' $SourceSnapshotId
                 Set-NoteProperty $w 'lastRenderedExcelHash' $sourceHash; Set-NoteProperty $w 'lastRenderedAt' (New-NowIso)
                 Set-NoteProperty $w 'renderProfileVersion' $Script:WordRenderProfileVersion; Set-WorkbookRenderedSheetSnapshot $w (Get-DataProperty $sync 'sheetNames' @())
-                Set-NoteProperty $w 'lastError' ''; Set-NoteProperty $w 'lastErrorUser' ''; Set-NoteProperty $w 'lastErrorAt' $null; Set-NoteProperty $w 'lastRenderAttemptHash' $sourceHash
+                Clear-SourceRenderFailure $w; Set-NoteProperty $w 'lastRenderAttemptHash' $sourceHash
                 $currentHash = Normalize-FileHash ([string](Get-DataProperty $w 'currentExcelHash' ''))
                 if ([string]::IsNullOrWhiteSpace($currentHash) -or $currentHash -eq $sourceHash) { Set-NoteProperty $w 'status' 'rendered-unchecked' }
                 else { Set-NoteProperty $w 'status' 'source-updated'; foreach ($p in @(Get-Array $st.pages | Where-Object { [string]$_.workbookId -eq $SourceId })) { Set-NoteProperty $p 'status' 'stale' } }
@@ -5836,7 +6573,7 @@ function Render-PdfSource([string]$Language, [string]$SourceId, [scriptblock]$Pr
                 Set-NoteProperty $w 'lastRenderedVersionId' $versionId; Set-NoteProperty $w 'lastRenderedSnapshotId' $SourceSnapshotId
                 Set-NoteProperty $w 'lastRenderedExcelHash' $sourceHash; Set-NoteProperty $w 'lastRenderedAt' (New-NowIso)
                 Set-NoteProperty $w 'renderProfileVersion' $Script:PdfImportProfileVersion; Set-WorkbookRenderedSheetSnapshot $w (Get-DataProperty $sync 'sheetNames' @())
-                Set-NoteProperty $w 'lastError' ''; Set-NoteProperty $w 'lastErrorUser' ''; Set-NoteProperty $w 'lastErrorAt' $null; Set-NoteProperty $w 'lastRenderAttemptHash' $sourceHash
+                Clear-SourceRenderFailure $w; Set-NoteProperty $w 'lastRenderAttemptHash' $sourceHash
                 $currentHash = Normalize-FileHash ([string](Get-DataProperty $w 'currentExcelHash' ''))
                 if ([string]::IsNullOrWhiteSpace($currentHash) -or $currentHash -eq $sourceHash) { Set-NoteProperty $w 'status' 'rendered-unchecked' }
                 else { Set-NoteProperty $w 'status' 'source-updated'; foreach ($p in @(Get-Array $st.pages | Where-Object { [string]$_.workbookId -eq $SourceId })) { Set-NoteProperty $p 'status' 'stale' } }
@@ -5949,8 +6686,12 @@ function Get-LastRenderAttemptFor([string]$WorkbookId) {
 function Set-WorkbookRenderError([string]$Language, [string]$WorkbookId, [string]$Message, [string]$Detail = '',
                                  [string]$AttemptedSnapshotId = '', [string]$AttemptedHash = '') {
     try {
-        $userMessage=ConvertTo-UserRenderError $Message
-        $noNumericTarget = ([string]$Message -match '半角数字だけの表示シートがありません')
+        $failure = Get-SourceRenderFailure $Language $WorkbookId $Message $Detail
+        $userMessage = [string]$failure.message
+        $inspectedSheets = $Script:LastExcelSheetDiagnosis
+        if ($null -ne $inspectedSheets -and [string]$inspectedSheets.workbookId -ne $WorkbookId) { $inspectedSheets = $null }
+        # 文面で約束したとおり、前のPDFとページの状態には手を付けない。
+        $noNumericTarget = ([string]$Message -match 'PDFやページ構成は変更していません')
         Update-StructureLocked $Language {
             param($structure)
             $wb=@(Get-Array $structure.workbooks | Where-Object { [string]$_.workbookId -eq $WorkbookId } | Select-Object -First 1)
@@ -5975,12 +6716,14 @@ function Set-WorkbookRenderError([string]$Language, [string]$WorkbookId, [string
                 Set-NoteProperty $wb[0] 'lastRenderErrorSnapshotId' ([string]$AttemptedSnapshotId)
                 Set-NoteProperty $wb[0] 'lastRenderErrorHash' ([string]$AttemptedHash)
                 Set-NoteProperty $wb[0] 'lastError' $Message; Set-NoteProperty $wb[0] 'lastErrorUser' $userMessage; Set-NoteProperty $wb[0] 'lastErrorAt' (New-NowIso)
+                Set-NoteProperty $wb[0] 'lastRenderErrorCode' ([string]$failure.code); Set-NoteProperty $wb[0] 'lastRenderHumanError' $userMessage
+                if ($null -ne $inspectedSheets) { Set-ExcelSheetDiagnosis $wb[0] $inspectedSheets.visibleSheets (Normalize-ExcelSheetSelection ([string](Get-DataProperty $wb[0] 'excelSheetSelectionMode' ''))) }
             }
         } | Out-Null
         $workspace=Get-WorkspacePath $Language
         $safeId=[regex]::Replace($WorkbookId,'[^A-Za-z0-9_.-]+','_')
         $logRel=Join-Path 'logs' ("render-error_{0}_{1}.json" -f $safeId,(New-RbId))
-        Write-JsonFile (Join-Path $workspace $logRel) ([ordered]@{workbookId=$WorkbookId;message=$Message;userMessage=$userMessage;detail=$Detail;at=New-NowIso})
+        Write-JsonFile (Join-Path $workspace $logRel) ([ordered]@{workbookId=$WorkbookId;code=[string]$failure.code;message=$Message;userMessage=$userMessage;detail=$Detail;at=New-NowIso})
         Update-StructureLocked $Language { param($structure) $wb=@(Get-Array $structure.workbooks|Where-Object{[string]$_.workbookId -eq $WorkbookId}|Select-Object -First 1); if($wb.Count){Set-NoteProperty $wb[0] 'lastRenderLog' $logRel} } | Out-Null
     } catch { }
 }
@@ -6100,7 +6843,7 @@ function Render-Workbook([string]$Language, [string]$WorkbookId, $SharedExcel = 
         Set-NoteProperty $wb 'lastError' ''
         Set-NoteProperty $wb 'lastErrorUser' ''
         Set-NoteProperty $wb 'lastErrorAt' $null
-        Update-StructureLocked $Language { param($st) $x=@(Get-Array $st.workbooks|Where-Object{[string]$_.workbookId -eq $WorkbookId}|Select-Object -First 1);if($x.Count){Set-NoteProperty $x[0] 'status' 'rendering';Set-NoteProperty $x[0] 'lastError' '';Set-NoteProperty $x[0] 'lastErrorUser' '';Set-NoteProperty $x[0] 'lastErrorAt' $null} } | Out-Null
+        Update-StructureLocked $Language { param($st) $x=@(Get-Array $st.workbooks|Where-Object{[string]$_.workbookId -eq $WorkbookId}|Select-Object -First 1);if($x.Count){Set-NoteProperty $x[0] 'status' 'rendering';Clear-SourceRenderFailure $x[0]} } | Out-Null
 
         # 誰かが保存した直後やウイルススキャン中は読み取りが一時的に失敗するため、少し待ってリトライする。
         # V5-§6.1/§C: 先にレンダリング入力を確定させる。
@@ -6316,9 +7059,16 @@ function Render-Workbook([string]$Language, [string]$WorkbookId, $SharedExcel = 
                 if ($deferredPrintCommunication) { [void](Set-ExcelPrintCommunicationSafe $excel $true) }
             }
             $timingsMs.sheetInspectionAndSetup = [int64]$sheetSetupTimer.ElapsedMilliseconds
+            $visibleSheetNames = @($allSheetNames | Where-Object { $hiddenSheetNames -notcontains $_ })
+            # Excelが途中で終わると、COMの読み取りは例外ではなく $null（シート0枚）を返す。シートが無いと
+            # 取り違えて、原稿や選び方のせいにしない。
+            if ($targetSheetNames.Count -eq 0 -and $null -eq $book.Worksheets) { throw 'Excelが途中で終了したため、シートを読み取れませんでした。もう一度変換してください。' }
+            $Script:LastExcelSheetDiagnosis = [pscustomobject]@{ workbookId = $WorkbookId; visibleSheets = [object[]]$visibleSheetNames }
             if ($targetSheetNames.Count -eq 0) {
                 try { if (Test-Path -LiteralPath $contentDir) { Remove-Item -LiteralPath $contentDir -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
                 if ($ExcelSheetSelection -eq 'numeric-only') {
+                    # 表示中のワークシートが1枚も無いブックは、選び方を切り替えても取り込めない。切り替えを勧める文面にしない。
+                    if ($visibleSheetNames.Count -eq 0) { throw 'PDF化対象の表示シートがありません。Excelで少なくとも1つのワークシートを表示してください。PDFやページ構成は変更していません。' }
                     throw '半角数字だけの表示シートがありません。シート名を半角数字（例: 1、2、10）にしてから、もう一度PDFを作成してください。PDFやページ構成は変更していません。'
                 }
                 throw 'PDF化対象の表示シートがありません。Excelで少なくとも1つのワークシートを表示してください。'
@@ -6487,6 +7237,8 @@ function Render-Workbook([string]$Language, [string]$WorkbookId, $SharedExcel = 
                 }
                 # V5-§2.4: currentExcel* はコピーしない(Scan-Updates の専有)。
                 foreach($name in @('lastRenderedVersionId','lastRenderedExcelHash','lastRenderedAt','renderProfileVersion','lastRenderedSheetSelectionMode','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','warnings','lastRenderLog')){Set-NoteProperty $lw $name (Get-DataProperty $wb $name $null)}
+                Clear-SourceRenderFailure $lw
+                Set-ExcelSheetDiagnosis $lw $visibleSheetNames (Normalize-ExcelSheetSelection ([string](Get-DataProperty $lw 'excelSheetSelectionMode' '')))
                 Set-NoteProperty $lw 'lastRenderedSnapshotId' ([string]$SourceSnapshotId)
                 Set-NoteProperty $lw 'renderEnvironmentFingerprint' ([string]$Script:CurrentRenderEnvFingerprint)
                 # V5-§6.3: ロック内で最新の currentExcelHash と突き合わせて status を決める。
@@ -6710,11 +7462,11 @@ function Invoke-AutoRender([string]$Language, [string[]]$WorkbookIds) {
                 $results += $r
             } catch {
                 $msg = $_.Exception.Message
-                $userMsg = ConvertTo-UserRenderError $msg
                 $att = Get-LastRenderAttemptFor $id
                 $errorDetail = Get-ErrorDetail $_
+                $failure = Get-SourceRenderFailure $Language $id $msg $errorDetail
                 Set-WorkbookRenderError $Language $id $msg $errorDetail ([string]$att.snapshotId) ([string]$att.hash)
-                $results += [ordered]@{ ok = $false; workbookId = $id; error = $msg; userError = $userMsg; detail = $errorDetail }
+                $results += [ordered]@{ ok = $false; workbookId = $id; code = [string]$failure.code; error = [string]$failure.message; userError = [string]$failure.message; detail = $errorDetail }
             }
         }
         $hasErrors = $false
@@ -7098,7 +7850,8 @@ function Start-FinalBuildJob([string]$Language, [string]$PackId, [string[]]$Targ
     } catch {
         Set-NoteProperty $initial 'status' 'failed'
         Set-NoteProperty $initial 'percent' 100
-        Set-NoteProperty $initial 'message' ("出力プロセスを起動できませんでした: " + $_.Exception.Message)
+        Set-NoteProperty $initial 'message' '出力プロセスを起動できませんでした。ReportBinderを一度終了してから、もう一度お試しください。'
+        Set-NoteProperty $initial 'errors' @([ordered]@{ targetId=''; targetName=''; code='job-start-failed'; error=[string]$initial.message; userError=[string]$initial.message; detail=(Get-ErrorDetail $_) })
         Write-RenderJobStatus $statusPath $initial
         throw
     }
@@ -7158,8 +7911,8 @@ function Invoke-FinalBuildJobFromFile([string]$JobPath) {
             $skipped = @(Get-Array (Get-DataProperty $result 'skipped' @()))
             Set-NoteProperty $status 'completed' $targetIds.Count
         } catch {
-            $message = [string]$_.Exception.Message
-            $errors += [ordered]@{ targetId=''; targetName='まとめて出力'; error=$message; userError=(ConvertTo-UserRenderError $message) }
+            $failure = ConvertTo-HumanFriendlyError $_ 'output'
+            $errors += [ordered]@{ targetId=''; targetName='まとめて出力'; code=[string]$failure.code; error=[string]$failure.message; userError=[string]$failure.message; detail=[string]$failure.technicalDetail }
             Set-NoteProperty $status 'failed' $targetIds.Count
         } finally {
             $Script:FinalBuildProgress = $null
@@ -7198,8 +7951,8 @@ function Invoke-FinalBuildJobFromFile([string]$JobPath) {
             else { $built += @(Build-DocumentPackPdf $language $packId $targetId) }
             Set-NoteProperty $status 'completed' ([int](Get-IntDataProperty $status 'completed' 0) + 1)
         } catch {
-            $message = [string]$_.Exception.Message
-            $errors += [ordered]@{ targetId=$targetId; targetName=$displayName; error=$message; userError=(ConvertTo-UserRenderError $message) }
+            $failure = ConvertTo-HumanFriendlyError $_ 'output'
+            $errors += [ordered]@{ targetId=$targetId; targetName=$displayName; code=[string]$failure.code; error=[string]$failure.message; userError=[string]$failure.message; detail=[string]$failure.technicalDetail }
             Set-NoteProperty $status 'failed' ([int](Get-IntDataProperty $status 'failed' 0) + 1)
         } finally {
             $Script:FinalBuildProgress = $null
@@ -7353,8 +8106,8 @@ function Start-RenderJob([string]$Language, [string[]]$WorkbookIds, [bool]$OnlyU
     } catch {
         $initial.status = 'failed'
         $initial.percent = 100
-        $initial.message = "PDF作成プロセスを起動できませんでした: $($_.Exception.Message)"
-        $initial.errors = @([ordered]@{ error = $_.Exception.Message; userError = (ConvertTo-UserRenderError $_.Exception.Message); detail = [string]$_ })
+        $initial.message = 'PDF作成プロセスを起動できませんでした。ReportBinderを一度終了してから、もう一度お試しください。'
+        $initial.errors = @([ordered]@{ code = 'job-start-failed'; error = [string]$initial.message; userError = [string]$initial.message; detail = (Get-ErrorDetail $_) })
         Write-RenderJobStatus $statusPath $initial
         throw
     }
@@ -7543,11 +8296,11 @@ function Invoke-RenderJobFromFile([string]$JobPath) {
                 $status.completed = [int]$status.completed + 1
             } catch {
                 $msg = $_.Exception.Message
-                $userMsg = ConvertTo-UserRenderError $msg
                 $att = Get-LastRenderAttemptFor $id
                 $errorDetail = Get-ErrorDetail $_
+                $failure = Get-SourceRenderFailure $language $id $msg $errorDetail
                 Set-WorkbookRenderError $language $id $msg $errorDetail ([string]$att.snapshotId) ([string]$att.hash)
-                $err = [ordered]@{ ok = $false; workbookId = $id; workbookName = $name; error = $msg; userError = $userMsg; detail = $errorDetail }
+                $err = [ordered]@{ ok = $false; workbookId = $id; workbookName = $name; code = [string]$failure.code; error = [string]$failure.message; userError = [string]$failure.message; detail = $errorDetail }
                 $status.errors = @($status.errors) + @($err)
                 $status.results = @($status.results) + @($err)
                 $status.failed = [int]$status.failed + 1
@@ -7569,9 +8322,10 @@ function Invoke-RenderJobFromFile([string]$JobPath) {
         Write-RenderJobStatus $statusPath $status
         $renderLoopSucceeded = $true
     } catch {
+        $jobFailure = ConvertTo-HumanFriendlyError $_ 'render'
         $status.status = 'failed'
-        $status.message = $_.Exception.Message
-        $status.errors = @($status.errors) + @([ordered]@{ error = $_.Exception.Message; userError = (ConvertTo-UserRenderError $_.Exception.Message); detail = [string]$_ })
+        $status.message = [string]$jobFailure.message
+        $status.errors = @($status.errors) + @([ordered]@{ code = [string]$jobFailure.code; error = [string]$jobFailure.message; userError = [string]$jobFailure.message; detail = [string]$jobFailure.technicalDetail })
         Write-RenderJobStatus $statusPath $status
         throw
     } finally {
@@ -7673,6 +8427,10 @@ function Set-PageReorderPlacement($Structure, [string]$Language, [string]$PackId
             if ($oldVolume -ne 'none') { [void]$affected.Add($oldVolume) }
             Set-NoteProperty $page 'volume' $volume
             Set-NoteProperty $page 'enabled' ($volume -ne 'none')
+            # 出力先から外したページには印を残す。未振り分けの一括配置が、わざと外した
+            # ページまで戻さないため。未振り分けの中だけで動かしたときは印を変えない。
+            if ($volume -ne 'none') { Set-NoteProperty $page 'excludedByUser' $false }
+            elseif ($oldVolume -ne 'none') { Set-NoteProperty $page 'excludedByUser' $true }
             Set-NoteProperty $page 'order' (($i+1)*10)
             Set-NoteProperty $page 'orderManual' $true
             Set-NoteProperty $page 'updatedAt' (New-NowIso)
@@ -7699,6 +8457,73 @@ function Reorder-Pages([string]$Language, $Body) {
         $affected = @(Set-PageReorderPlacement $structure $Language $cat $allowed $volumeObject $validated)
         if ($affected.Count -gt 0) { Mark-VolumeNeedsRebuild $structure $Language $cat @($affected) 'reorder' 'ページ構成を変更しました' }
         return [ordered]@{ pages=$structure.pages; volumes=$structure.volumes; affectedVolumes=@($affected); layoutSnapshotId=$layoutSnapshotId; updatedAt=(New-NowIso) }
+    } $baseLayout $requestedScope
+}
+
+# 未振り分けのページを、指定した出力先へまとめて配置する。
+# 変換しただけのページは最初から enabled=$false で未振り分けに入る。enabled だけを見ると
+# 新しいページまで対象から外れるので、「わざと外した」かどうかは excludedByUser と、
+# 出力先が決まったまま無効になっているか（以前の版の無効化）で見分ける。
+function Move-UnassignedPagesToTarget([string]$Language, $Body) {
+    $requestedScope = ([string](Get-DataProperty $Body 'packId' (Get-DataProperty $Body 'category' ''))).Trim()
+    if ([string]::IsNullOrWhiteSpace($requestedScope)) { throw [ArgumentException]::new('packId が必要です。') }
+    $baseLayout = Get-RequestedBaseLayout $Body
+    $requestedTarget = ([string](Get-DataProperty $Body 'targetId' '')).Trim().ToLowerInvariant()
+    if ($requestedTarget -in @('none','unassigned')) { throw [ArgumentException]::new('配置先の出力先を選んでください。') }
+    $includeExcluded = Get-RequestFlag $Body 'includeExcludedByUser' $false
+    # 空の配列は「対象なし」であって「指定なし（全件）」ではない。関数越しに受け取ると
+    # 空配列が $null に化けるため、プロパティを直接読んで区別する。
+    $wantedIds = $null
+    if ((Test-ConfigHasKey $Body 'pageIds') -and $null -ne $Body.pageIds) {
+        $wantedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($wantedId in @($Body.pageIds)) { [void]$wantedIds.Add([string]$wantedId) }
+    }
+    return Update-StructureLocked $Language {
+        param($st)
+        $laneScope = Resolve-DocumentPackScope $st $requestedScope $false
+        $lanePackId = [string]$laneScope.packId
+        $destinationId = $requestedTarget
+        if ([string]::IsNullOrWhiteSpace($destinationId)) {
+            $destinationId = Get-PackNewItemTargetId $Language $laneScope.pack
+            if ($destinationId -eq 'unassigned') { $destinationId = Get-PackFirstTargetId $Language $laneScope.pack }
+            if ($destinationId -eq 'unassigned') { throw [ArgumentException]::new('この一式には出力先がありません。ひな形に出力先を追加してからやり直してください。') }
+        } else { $destinationId = Assert-PackTargetId $Language $laneScope.pack $destinationId }
+        $destinationVolume = Get-LegacyVolumeFromTargetId $Language $destinationId
+        $destinationName = Get-PackTargetDisplayName $Language $laneScope.pack $destinationId
+        $ownedWorkbookIds = @{}
+        foreach ($wb in @(Get-Array $st.workbooks | Where-Object { Test-WorkbookPack $_ $lanePackId })) { $ownedWorkbookIds[[string]$wb.workbookId] = $true }
+        $moving = @(); $skippedExcluded = 0
+        $undecided = @(Get-Array $st.pages | Where-Object {
+            $ownedWorkbookIds.ContainsKey([string]$_.workbookId) -and ([string](Get-DataProperty $_ 'volume' 'none') -eq 'none' -or (Get-DataProperty $_ 'enabled' $true) -eq $false)
+        } | Sort-Object {[double](Get-DataProperty $_ 'order' 0)}, {[string](Resolve-PageId $_)})
+        foreach ($page in $undecided) {
+            if ($null -ne $wantedIds -and -not $wantedIds.Contains((Resolve-PageId $page))) { continue }
+            $leftOutOnPurpose = [bool](Get-DataProperty $page 'excludedByUser' $false) -or [string](Get-DataProperty $page 'volume' 'none') -ne 'none'
+            if ($leftOutOnPurpose -and -not $includeExcluded) { $skippedExcluded++; continue }
+            $moving += $page
+        }
+        $outcome = [ordered]@{
+            movedCount = $moving.Count; movedPageIds = [object[]]@($moving | ForEach-Object { Resolve-PageId $_ }); skippedExcludedCount = $skippedExcluded
+            targetId = $destinationId; targetName = $destinationName; snapshotId = ''; layoutSnapshotId = ''
+            pages = $st.pages; volumes = $st.volumes; affectedVolumes = [object[]]@(); updatedAt = (New-NowIso)
+        }
+        if ($moving.Count -eq 0) { $outcome['__noStructureWrite'] = $true; return $outcome }
+        # 戻せる場所を作れないときは動かさない。
+        $undoId = Save-LayoutSnapshot $Language $lanePackId 'assign-unassigned' $st
+        if ([string]::IsNullOrWhiteSpace($undoId)) { throw '移動前のページ構成を保存できないため、まとめて配置するのを中止しました。保存先のフォルダーに書き込めるか確認してから、もう一度お試しください。' }
+        Add-PagesInSheetOrder $st $moving $destinationVolume $lanePackId
+        foreach ($page in $moving) {
+            Set-NoteProperty $page 'volume' $destinationVolume
+            Set-NoteProperty $page 'enabled' $true
+            Set-NoteProperty $page 'excludedByUser' $false
+            Set-NoteProperty $page 'updatedAt' (New-NowIso)
+        }
+        foreach ($volume in @(Get-PackVolumeList $Language $laneScope.pack $true)) { [void](Renumber-VolumeOrder $st $volume $lanePackId) }
+        Apply-DefaultNumberingPerVolume $Language $st $lanePackId
+        Mark-VolumeNeedsRebuild $st $Language $lanePackId @($destinationVolume) 'reorder' ('未振り分けのページを{0}件配置しました' -f $moving.Count)
+        $outcome['snapshotId'] = $undoId; $outcome['layoutSnapshotId'] = $undoId
+        $outcome['affectedVolumes'] = [object[]]@($destinationVolume)
+        return $outcome
     } $baseLayout $requestedScope
 }
 
@@ -7786,6 +8611,7 @@ function Update-Page([string]$Language, $Body) {
             if (@(Get-PackVolumeList $Language (Resolve-DocumentPackScope $structure $requestedScope $false).pack $true) -notcontains $targetVolume) { throw [ArgumentException]::new('不正なvolumeです。') }
             Set-NoteProperty $p 'volume' $targetVolume
             Set-NoteProperty $p 'enabled' ($targetVolume -ne 'none')
+            Set-NoteProperty $p 'excludedByUser' ($targetVolume -eq 'none')
             $structural = $true
         }
         if ($null -ne $Body.numberingMode) {
@@ -7810,9 +8636,11 @@ function Update-Page([string]$Language, $Body) {
                     throw [ArgumentException]::new('出力するページは、本体または補足へ割り当ててください。')
                 }
                 Set-NoteProperty $p 'enabled' $true
+                Set-NoteProperty $p 'excludedByUser' $false
             } else {
                 Set-NoteProperty $p 'enabled' $false
                 Set-NoteProperty $p 'volume' 'none'
+                Set-NoteProperty $p 'excludedByUser' $true
             }
             $structural = $true
         }
@@ -8027,6 +8855,23 @@ function Assert-PackOutputPathsDistinct($Structure, [string]$Language, [string]$
     }
 }
 
+function Get-FinalBookmarkTitle([string]$Language, [string]$SectionTitle, [string]$Title) {
+    # PDFのしおりの文字。自動で付くページ名は「ファイル名 / Page 1」なので、原稿名をそのまま前に
+    # 付けると同じファイル名が2回並ぶ。その形のときだけ1回にまとめ、ほかは「原稿名 / ページ名」にする。
+    # 原稿名の拡張子は、Excel・Word・PowerPoint・PDF のどれでも付けない。
+    # ページ名そのもの（指紋に入る値）は変えない。
+    if ([string]::IsNullOrWhiteSpace($SectionTitle)) { return $Title }
+    $stem = [regex]::Replace($SectionTitle, '\.(?:xlsx|xlsm|docx|pptx|pdf)$', '', 'IgnoreCase')
+    if ($Title -eq $stem -or $Title -eq $SectionTitle) { return $stem }
+    foreach ($prefix in @("$SectionTitle / ", "$stem / ")) {
+        if ($Title.Length -le $prefix.Length -or -not $Title.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $rest = $Title.Substring($prefix.Length)
+        if ($Language -ne 'en') { $rest = [regex]::Replace($rest, '^Page (\d+)$', '$1ページ') }
+        return "$stem / $rest"
+    }
+    return "$stem / $Title"
+}
+
 function Get-FinalBuildInputSnapshot($Structure,[string]$Language,[string]$Volume,[string]$Category) {
     $scope=Resolve-DocumentPackScope $Structure $Category $false;$packId=[string]$scope.packId;$cat=[string]$scope.category
     if(@(Get-PackVolumeList $Language $scope.pack $false) -notcontains $Volume){throw [ArgumentException]::new("不正な成果物です: $Volume")}
@@ -8100,7 +8945,7 @@ function Get-FinalBuildInputSnapshot($Structure,[string]$Language,[string]$Volum
         $rangeValue=Get-DataProperty $p 'pageRange' (Get-DataProperty $item 'pageRange' $null);$range=$null;try{$range=ConvertTo-NormalizedPageRange $rangeValue}catch{$blockers.Add([ordered]@{code='invalid-page-range';pageTitle=$title;workbookName=$wbName;message=$_.Exception.Message})}
         $rangeStart=if($null -ne $range){[int]$range.start}else{1};$rangeEnd=if($null -ne $range){[int]$range.end}else{$sourcePageCount}
         if($rangeStart -gt $sourcePageCount -or $rangeEnd -gt $sourcePageCount){$blockers.Add([ordered]@{code='page-range-out-of-bounds';pageTitle=$title;workbookName=$wbName;message="ページ範囲 $rangeStart-$rangeEnd は変換PDF（$sourcePageCount ページ）の範囲外です。"})}
-        $sourceType=[string](Get-DataProperty $source 'sourceType' (Get-DataProperty $wb 'sourceType' 'excel'));$sourceKey=[string](Get-DataProperty $unit 'sourceKey' ([string]$p.sheetName));$sectionId="source:$([string]$p.workbookId)";$sectionTitle=[string](Get-DataProperty $source 'displayName' (Get-DataProperty $wb 'displayName' $wbName));$bookmarkTitle=if([string]::IsNullOrWhiteSpace($sectionTitle)){$title}else{"$sectionTitle / $title"}
+        $sourceType=[string](Get-DataProperty $source 'sourceType' (Get-DataProperty $wb 'sourceType' 'excel'));$sourceKey=[string](Get-DataProperty $unit 'sourceKey' ([string]$p.sheetName));$sectionId="source:$([string]$p.workbookId)";$sectionTitle=[string](Get-DataProperty $source 'displayName' (Get-DataProperty $wb 'displayName' $wbName));$bookmarkTitle=Get-FinalBookmarkTitle $Language $sectionTitle $title
         $normalized=($rel -replace '\\','/').ToLowerInvariant();$fpPages.Add([ordered]@{pageId=$pageId;itemId=[string](Get-DataProperty $item 'itemId' $pageId);order=[double]$p.order;enabled=[bool]$p.enabled;volume=[string]$p.volume;title=$title;pageRange=$range;numberingMode=[string]$p.numberingMode;contentPdf=$normalized;contentPdfSize=$size;contentPdfLastWriteUtcTicks=$ticks;lastRenderedVersionId=[string]$wb.lastRenderedVersionId})
         if($full){$manifest.Add([ordered]@{pageId=$pageId;itemId=[string](Get-DataProperty $item 'itemId' $pageId);sourceId=[string]$p.workbookId;unitId=$unitId;artifactId=[string](Get-DataProperty $artifact 'artifactId' $artifactId);sourceType=$sourceType;sourceKey=$sourceKey;title=$title;bookmarkTitle=$bookmarkTitle;sectionId=$sectionId;sectionTitle=$sectionTitle;sourcePdf=$full;sourcePageStart=$rangeStart;sourcePageEnd=$rangeEnd;sourcePageCount=$sourcePageCount;numberingMode=[string]$p.numberingMode;punchShiftPt=(Convert-CmToPt 0.2)})}
     }
@@ -8644,7 +9489,7 @@ function Render-PowerPointSource([string]$Language, [string]$SourceId, [scriptbl
                 Set-NoteProperty $w 'lastRenderedVersionId' $versionId; Set-NoteProperty $w 'lastRenderedSnapshotId' $SourceSnapshotId
                 Set-NoteProperty $w 'lastRenderedExcelHash' $sourceHash; Set-NoteProperty $w 'lastRenderedAt' (New-NowIso)
                 Set-NoteProperty $w 'renderProfileVersion' $Script:PowerPointRenderProfileVersion; Set-WorkbookRenderedSheetSnapshot $w (Get-DataProperty $sync 'sheetNames' @())
-                Set-NoteProperty $w 'lastError' ''; Set-NoteProperty $w 'lastErrorUser' ''; Set-NoteProperty $w 'lastErrorAt' $null; Set-NoteProperty $w 'lastRenderAttemptHash' $sourceHash
+                Clear-SourceRenderFailure $w; Set-NoteProperty $w 'lastRenderAttemptHash' $sourceHash
                 $currentHash = Normalize-FileHash ([string](Get-DataProperty $w 'currentExcelHash' ''))
                 if ([string]::IsNullOrWhiteSpace($currentHash) -or $currentHash -eq $sourceHash) { Set-NoteProperty $w 'status' 'rendered-unchecked' }
                 else { Set-NoteProperty $w 'status' 'source-updated'; foreach ($p in @(Get-Array $st.pages | Where-Object { [string]$_.workbookId -eq $SourceId })) { Set-NoteProperty $p 'status' 'stale' } }
@@ -8729,7 +9574,7 @@ function Register-PowerPointSource([string]$Language, [string]$RelativePath, [st
         if ($existing.Count -gt 0) {
             $old = $existing[0]
             Set-NoteProperty $candidate 'workbookId' ([string]$old.workbookId)
-            foreach ($name in @('lastRenderedVersionId','lastRenderedSnapshotId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','ownerDepartment','required','defaultTargetId','requirementId','sourcePageCount')) {
+            foreach ($name in @('lastRenderedVersionId','lastRenderedSnapshotId','lastRenderedExcelHash','lastRenderedAt','lastRenderedSheets','lastRenderedSheetFingerprint','lastRenderLog','renderProfileVersion','lastError','lastErrorUser','lastErrorAt','lastRenderAttemptHash','lastRenderErrorCode','lastRenderHumanError','defaultTargetAuto','ownerDepartment','required','defaultTargetId','requirementId','sourcePageCount')) {
                 Set-NoteProperty $candidate $name (Get-DataProperty $old $name $null)
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$candidate.lastRenderedExcelHash)) {
@@ -8779,7 +9624,8 @@ function Get-PackProgressDashboard($Structure, [string]$Language, [string]$Struc
         # the workbook card correctly said its conversion PDF was current.
         $needsRender = @($workbooks | Where-Object { -not (Test-WorkbookRenderIsCurrent $_) }).Count
 
-        $unassigned = @($pages | Where-Object { [bool](Get-DataProperty $_ 'enabled' $true) -eq $false -or [string](Get-DataProperty $_ 'volume' 'none') -eq 'none' }).Count
+        # 利用者がわざと外したページ（excludedByUser）は、もう決め終えたページ。残り作業に数えない。
+        $unassigned = @($pages | Where-Object { ([bool](Get-DataProperty $_ 'enabled' $true) -eq $false -or [string](Get-DataProperty $_ 'volume' 'none') -eq 'none') -and -not [bool](Get-DataProperty $_ 'excludedByUser' $false) }).Count
         $targetRows = @(); $allBlockers = @(); $targetFingerprints = [ordered]@{}
         foreach ($target in @(Get-Array (Get-DataProperty $pack 'targets' @()))) {
             $targetId = [string](Get-DataProperty $target 'targetId' '')
@@ -9052,7 +9898,7 @@ function Build-DocumentPackPdf([string]$Language, [string]$PackId, [string]$Targ
         if (Test-Path -LiteralPath $outputPath) {
             $handle = $null
             try { $handle = [IO.File]::Open($outputPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
-            catch { throw "出力先の提出用PDFが開かれているため上書きできません: $outputName" }
+            catch { throw [IO.IOException]::new("出力先の提出用PDFが開かれているため上書きできません: $outputName", $_.Exception) }
             finally { if ($handle) { $handle.Dispose() } }
         }
         $manifest = [ordered]@{
@@ -9126,10 +9972,51 @@ function Build-DocumentPackPdf([string]$Language, [string]$PackId, [string]$Targ
     }
 }
 
+# 画面へ返す原稿の記録。ファイルの状態は保存せず、応答のたびに確かめて載せる。
+# Get-Structure の結果は共有キャッシュなので、写しを作ってから項目を足す。
+$Script:StateLockProbeBudgetMs = 700
+
+function ConvertTo-StateWorkbookView($Workbook, $HealthContext) {
+    $view = [ordered]@{}
+    if ($Workbook -is [System.Collections.IDictionary]) { foreach ($key in @($Workbook.Keys)) { $view[[string]$key] = $Workbook[$key] } }
+    else { foreach ($property in $Workbook.PSObject.Properties) { $view[$property.Name] = $property.Value } }
+    if (-not $view.Contains('matchedSheetCount')) { $view['matchedSheetCount'] = $null }
+    foreach ($name in @('excludedVisibleSheets','availableVisibleSheets')) {
+        $sheetNames = @()
+        if ($view.Contains($name) -and $null -ne $view[$name]) { $sheetNames = @(Get-Array $view[$name]) }
+        $view[$name] = [object[]]$sheetNames
+    }
+    if (-not $view.Contains('lastRenderErrorCode') -or $null -eq $view['lastRenderErrorCode']) {
+        # この項目が無い版で記録された失敗にも、同じ基準で原因と次の一手を付ける。
+        $view['lastRenderErrorCode'] = ''; $view['lastRenderHumanError'] = ''
+        $savedError = [string](Get-DataProperty $Workbook 'lastError' '')
+        if (-not [string]::IsNullOrWhiteSpace($savedError)) {
+            $failure = ConvertTo-HumanFriendlyError $savedError 'render' ([string](Get-DataProperty $Workbook 'fileName' '')) $view['availableVisibleSheets']
+            $view['lastRenderErrorCode'] = [string]$failure.code; $view['lastRenderHumanError'] = [string]$failure.message
+        }
+    }
+    Set-SourceHealthFields $view $HealthContext ([string](Get-DataProperty $Workbook 'relativePath' ''))
+    return [pscustomobject]$view
+}
+
+function Get-StateWorkbookViews($Workbooks, [string]$SubmissionDir, [bool]$ProbeSourceLocks) {
+    $records = @(Get-Array $Workbooks)
+    $views = @()
+    if ($records.Count -gt 0) {
+        $budgetMs = $(if ($ProbeSourceLocks) { [int]$Script:StateLockProbeBudgetMs } else { 0 })
+        $healthContext = New-SourceHealthContext $SubmissionDir $budgetMs
+        foreach ($record in $records) {
+            # 1件の記録が壊れていても、画面全体の状態を返せなくしない。
+            try { $views += (ConvertTo-StateWorkbookView $record $healthContext) } catch { $views += $record }
+        }
+    }
+    return ,([object[]]$views)
+}
+
 # $StructureViewSink（ハッシュテーブル）を渡すと、読んだ structure とその版を 'view' に入れて返す。
 # /api/v2/state はそれを使い回し、同じ要求の中で structure を読み直さない（読み直すと版が変わった
 # ときに要求内のスナップショットのキャッシュが外れ、全出力先を作り直していた）。
-function Get-StatePayload([string]$Language, $StructureViewSink = $null) {
+function Get-StatePayload([string]$Language, $StructureViewSink = $null, [bool]$ProbeSourceLocks = $true) {
     $paths = Get-Paths
     $configured = $false
     if ($paths -and [string]$paths.submissionDir -and [string]$paths.dataDir -and [string]$paths.outputDir) { $configured = $true }
@@ -9199,6 +10086,11 @@ function Get-StatePayload([string]$Language, $StructureViewSink = $null) {
         try { foreach ($pack in $publicPacks) { $layoutFingerprints[[string]$pack.packId] = Get-PageLayoutFingerprint $structure ([string]$pack.packId) } }
         catch { Write-Warning ('ページ構成の指紋を計算できません: ' + $_.Exception.Message) }
     }
+    # 印の無いページでも、画面が必ず真偽値を読めるようにする。
+    foreach ($page in $pages) { if ($null -ne $page -and -not (Test-ConfigHasKey $page 'excludedByUser')) { Set-NoteProperty $page 'excludedByUser' $false } }
+    $stateStructure = ConvertTo-V4StructureCompatibilityView $structure
+    $workbookViews = Get-StateWorkbookViews $workbooks ([string](Get-DataProperty $paths 'submissionDir' '')) $ProbeSourceLocks
+    Set-NoteProperty $stateStructure 'workbooks' $workbookViews
     return [ordered]@{
         ok = $true
         token = $Script:Token
@@ -9206,13 +10098,13 @@ function Get-StatePayload([string]$Language, $StructureViewSink = $null) {
         paths = $paths
         packTemplates = $packTemplates
         packs = $publicPacks
-        structure = ConvertTo-V4StructureCompatibilityView $structure
+        structure = $stateStructure
         layoutFingerprints = $layoutFingerprints
         structureLoadError = $structureLoadError
         finalReadiness = $(if ($configured -and -not $structureLoadError) { Get-AllFinalReadiness $structure $Language $false $structureStamp } else { [ordered]@{} })
         packProgress = $packProgress
         summary = $summary
-        recentErrors = @(Get-Array $workbooks | Where-Object { [string]$_.status -eq 'render-error' -or -not [string]::IsNullOrWhiteSpace([string]$_.lastError) } | ForEach-Object { [ordered]@{ workbookId = [string]$_.workbookId; fileName = [string]$_.fileName; displayName = [string]$_.displayName; message = [string]$_.lastErrorUser; detail = [string]$_.lastError; at = [string]$_.lastErrorAt } })
+        recentErrors = @($workbookViews | Where-Object { [string]$_.status -eq 'render-error' -or -not [string]::IsNullOrWhiteSpace([string]$_.lastError) } | ForEach-Object { [ordered]@{ workbookId = [string]$_.workbookId; fileName = [string]$_.fileName; displayName = [string]$_.displayName; code = [string](Get-DataProperty $_ 'lastRenderErrorCode' ''); message = [string]$_.lastErrorUser; detail = [string]$_.lastError; at = [string]$_.lastErrorAt } })
         pdfjsPresent = ($pdfjsClassic -or $pdfjsModule)
         pdfjsMode = $pdfjsMode
         excelPrintProfileVersion = $Script:ExcelPrintProfileVersion
@@ -9227,9 +10119,11 @@ function Get-StatePayload([string]$Language, $StructureViewSink = $null) {
     }
 }
 
-function Get-V2StatePayload([string]$Language) {
+# ページ操作の応答でも返すため、既定ではファイルを開く確認をしない（並べ替えのたびに共有
+# フォルダーの全原稿を開かない）。ファイルの状態を確かめる呼び出しだけ $true を渡す。
+function Get-V2StatePayload([string]$Language, [bool]$ProbeSourceLocks = $false) {
     $legacyView = @{}
-    $legacy = Get-StatePayload $Language $legacyView
+    $legacy = Get-StatePayload $Language $legacyView $ProbeSourceLocks
     $configured = [bool](Get-DataProperty $legacy 'configured' $false)
     $structureLoadError = [string](Get-DataProperty $legacy 'structureLoadError' '')
     $structureStamp = ''
@@ -9258,7 +10152,10 @@ function Get-V2StatePayload([string]$Language) {
         }
     }
     $sources = @()
+    $workbookViews = @{}
+    foreach ($workbookView in @(Get-Array $legacy.structure.workbooks)) { $workbookViews[[string](Get-DataProperty $workbookView 'workbookId' '')] = $workbookView }
     foreach ($source in @(Get-Array (Get-DataProperty $structure 'sources' @()))) {
+        $workbookView = $workbookViews[[string](Get-DataProperty $source 'sourceId' '')]
         $sources += [pscustomobject][ordered]@{
             sourceId = [string](Get-DataProperty $source 'sourceId' '')
             packId = [string](Get-DataProperty $source 'packId' '')
@@ -9276,6 +10173,14 @@ function Get-V2StatePayload([string]$Language) {
             lastRenderedSnapshotId = [string](Get-DataProperty $source 'lastRenderedSnapshotId' '')
             lastRenderedVersionId = [string](Get-DataProperty $source 'lastRenderedVersionId' '')
             lastRenderedAt = Get-DataProperty $source 'lastRenderedAt' $null
+            matchedSheetCount = Get-DataProperty $workbookView 'matchedSheetCount' $null
+            excludedVisibleSheets = [object[]]@(Get-Array (Get-DataProperty $workbookView 'excludedVisibleSheets' @()))
+            availableVisibleSheets = [object[]]@(Get-Array (Get-DataProperty $workbookView 'availableVisibleSheets' @()))
+            lastRenderErrorCode = [string](Get-DataProperty $workbookView 'lastRenderErrorCode' '')
+            lastRenderHumanError = [string](Get-DataProperty $workbookView 'lastRenderHumanError' '')
+            lockStatus = [string](Get-DataProperty $workbookView 'lockStatus' 'ok')
+            humanHint = [string](Get-DataProperty $workbookView 'humanHint' '')
+            lockStatusVerified = [bool](Get-DataProperty $workbookView 'lockStatusVerified' $false)
         }
     }
     return [ordered]@{
@@ -9305,6 +10210,225 @@ function Get-V2StatePayload([string]$Language) {
         recentErrors = @(Get-Array (Get-DataProperty $legacy 'recentErrors' @()))
         inputHistoryEnabled = [bool](Get-DataProperty $legacy 'inputHistoryEnabled' $false)
         changeSummaries = Get-DataProperty $legacy 'changeSummaries' ([ordered]@{})
+    }
+}
+
+function Get-RequestFlag($Body, [string]$Name, [bool]$DefaultValue) {
+    # null は「指定なし」。文字列の "false" を真と読んで、頼まれていない操作をしない。
+    $value = Get-DataProperty $Body $Name $null
+    if ($null -eq $value) { return $DefaultValue }
+    if ($value -is [string]) { return ($value.Trim().ToLowerInvariant() -in @('1','true','yes')) }
+    return [bool]$value
+}
+
+# /api/state と同じ形の状態に、操作した一式の出力準備（readiness）を足して返す。
+# /api/state の finalReadiness は組み込み区分だけなので、そのまま返すと、配置した直後の
+# 画面が「出力の準備」を古いまま表示する。
+function New-PackMutationState([string]$Language, [string]$PackId) {
+    $stateView = @{}
+    $payload = Get-StatePayload $Language $stateView $false
+    if (-not $stateView.ContainsKey('view')) { return $payload }
+    try {
+        $structure = $stateView['view'].structure
+        $scope = Resolve-DocumentPackScope $structure $PackId $true
+        $volumes = [ordered]@{}
+        foreach ($volume in @(Get-PackVolumeList $Language $scope.pack $false)) {
+            $volumes[$volume] = ConvertTo-FinalReadinessResponse (Get-FinalBuildReadiness $structure $Language $volume ([string]$scope.packId) $true ([string]$stateView['view'].stamp))
+        }
+        Set-NoteProperty $payload.finalReadiness ([string]$scope.packId) ([ordered]@{ volumes = $volumes })
+    } catch { Write-Warning ('出力の準備状況を応答に載せられませんでした: ' + $_.Exception.Message) }
+    return $payload
+}
+
+# ---- 作成前の点検（プレフライト） ----------------------------------------------------
+function Test-OutputPdfLocked([string]$Path) {
+    # 書き込みで開けるかだけを見て、すぐ閉じる。中身には触れない。使用中以外の理由
+    # （読み取り専用など）は、開いているアプリの問題ではないのでここでは数えない。
+    $handle = $null
+    try { $handle = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); return $false }
+    catch { return ((Get-FailureWin32Code $_) -in @(32, 33)) }
+    finally { if ($null -ne $handle) { $handle.Close() } }
+}
+
+function New-PreflightIssue([string]$Severity, [string]$Code, [string]$SourceId, [string]$RelativePath, [string]$TargetId, [string]$Message, [string]$NextAction) {
+    return [pscustomobject][ordered]@{ severity = $Severity; code = $Code; sourceId = $SourceId; relativePath = $RelativePath; targetId = $TargetId; message = $Message; nextAction = $NextAction }
+}
+
+function Split-CauseAndAction([string]$Text, [string]$FileName, [string]$DefaultAction) {
+    # 「原因。次の一手。」の形の文を、点検結果の message と nextAction に分ける。
+    # ファイル名の中の「。」では区切らない。
+    $value = ([string]$Text).Trim()
+    $nameAt = $(if ([string]::IsNullOrEmpty($FileName)) { -1 } else { $value.IndexOf($FileName, [StringComparison]::Ordinal) })
+    $cut = $value.IndexOf('。', $(if ($nameAt -ge 0) { $nameAt + $FileName.Length } else { 0 }))
+    if ($cut -lt 0) { return [pscustomobject]@{ cause = $value; action = $DefaultAction } }
+    $action = $value.Substring($cut + 1).Trim()
+    if ([string]::IsNullOrWhiteSpace($action)) { $action = $DefaultAction }
+    return [pscustomobject]@{ cause = $value.Substring(0, $cut + 1); action = $action }
+}
+
+function Get-SourceStaleReason($Workbook, [string]$FullPath) {
+    # 変換結果が今の原稿と合っているか。更新確認（Scan-Updates）の前でも気づけるよう現物を見る。
+    # 更新時刻とサイズが記録どおりなら中身は読まない。違うときだけハッシュで確かめる。
+    $status = [string](Get-DataProperty $Workbook 'status' '')
+    if ($status -eq 'rendering') { return 'rendering' }
+    $item = [IO.FileInfo]::new($FullPath)
+    $asRecorded = ([string]$item.LastWriteTimeUtc.Ticks -eq [string](Get-DataProperty $Workbook 'currentExcelLastWriteUtcTicks' '')) -and ([int64]$item.Length -eq [int64](Get-DataProperty $Workbook 'currentExcelSize' -1))
+    if ($status -eq 'render-error') { return $(if ($asRecorded) { 'failed' } else { 'updated' }) }
+    $renderedHash = Normalize-FileHash ([string](Get-DataProperty $Workbook 'lastRenderedExcelHash' ''))
+    if ([string]::IsNullOrWhiteSpace($renderedHash)) { return 'never' }
+    if (-not $asRecorded -and (Normalize-FileHash (New-Sha256 $FullPath)) -ne $renderedHash) { return 'updated' }
+    if (-not (Test-WorkbookRenderIsCurrent $Workbook)) { return 'updated' }
+    return ''
+}
+
+function Get-SourcePreflightIssues($Source, $HealthContext) {
+    $sourceId = [string](Get-DataProperty $Source 'workbookId' '')
+    $relativePath = [string](Get-DataProperty $Source 'relativePath' '')
+    $name = [IO.Path]::GetFileName($relativePath)
+    $health = Get-SourceFileHealth $HealthContext $relativePath
+    $lockStatus = [string]$health.lockStatus
+    if ($lockStatus -ne 'ok') {
+        $hint = Split-CauseAndAction ([string]$health.humanHint) '' '正しい内容のファイルを保存し直してから、もう一度確認してください。'
+        New-PreflightIssue $(if ($lockStatus -eq 'open-in-app') { 'warning' } else { 'error' }) $lockStatus $sourceId $relativePath '' ("「${name}」：" + $hint.cause) $hint.action
+        # 読めないファイルの中身は、これ以上調べられない。
+        if ($lockStatus -ne 'open-in-app') { return }
+    }
+    $fullPath = Join-Path ([string]$HealthContext.directory) $name
+    if ([string](Get-DataProperty $Source 'sourceType' 'excel') -eq 'excel' -and (Normalize-ExcelSheetSelection ([string](Get-DataProperty $Source 'excelSheetSelectionMode' ''))) -eq 'numeric-only') {
+        $visibleNames = Read-ExcelVisibleSheetNames $fullPath
+        if ($null -eq $visibleNames) { $visibleNames = @(Get-Array (Get-DataProperty $Source 'availableVisibleSheets' @())) }
+        if (@($visibleNames).Count -gt 0 -and @($visibleNames | Where-Object { Test-StrictNumericSheetName $_ }).Count -eq 0) {
+            New-PreflightIssue 'error' 'no-numeric-sheets' $sourceId $relativePath '' (Format-NoNumericSheetsCause "「${name}」" $visibleNames) $Script:IncludeAllSheetsHint
+            return
+        }
+    }
+    $staleReason = ''
+    try { $staleReason = Get-SourceStaleReason $Source $fullPath } catch { }
+    if ($staleReason -eq 'never') { New-PreflightIssue 'warning' 'stale' $sourceId $relativePath '' "「${name}」はまだPDFに変換されていません。" 'この原稿を変換してください。' }
+    elseif ($staleReason -eq 'rendering') { New-PreflightIssue 'warning' 'stale' $sourceId $relativePath '' "「${name}」は変換中です。" '変換が終わってから、もう一度確認してください。' }
+    elseif ($staleReason -eq 'updated') { New-PreflightIssue 'warning' 'stale' $sourceId $relativePath '' "「${name}」は前回の変換のあとに、内容か変換の設定が変わっています。" 'もう一度変換して、最新の内容を取り込んでください。' }
+    elseif ($staleReason -eq 'failed') {
+        $reason = [string](Get-DataProperty $Source 'lastRenderHumanError' '')
+        if ([string]::IsNullOrWhiteSpace($reason)) { $reason = [string](ConvertTo-HumanFriendlyError ([string](Get-DataProperty $Source 'lastError' '')) 'render' $name).message }
+        $failure = Split-CauseAndAction $reason $name '原因を直してから、もう一度変換してください。'
+        $label = $(if (([string]$failure.cause).Contains($name)) { '前回の変換に失敗しています：' } else { "「${name}」は前回の変換に失敗しています：" })
+        New-PreflightIssue 'error' 'stale' $sourceId $relativePath '' ($label + $failure.cause) $failure.action
+    }
+}
+
+function Get-SourcePreflight([string]$Language, [string]$PackId) {
+    if ([string]::IsNullOrWhiteSpace($PackId)) { throw [ArgumentException]::new('packId が必要です。') }
+    $paths = Get-Paths
+    $structure = Get-Structure $Language
+    $scope = Resolve-DocumentPackScope $structure $PackId $true
+    $sources = @(Get-Array $structure.workbooks | Where-Object { Test-WorkbookPack $_ ([string]$scope.packId) })
+    $issues = @()
+    $healthContext = New-SourceHealthContext ([string]$paths.submissionDir) 5000
+    if ($sources.Count -gt 0 -and -not [bool]$healthContext.available) {
+        # フォルダーごと見えないときに、原稿の数だけ「見つからない」を並べない。
+        $issues += New-PreflightIssue 'error' 'missing' '' '' '' '原稿フォルダーを開けません。' '共有フォルダーやVPNの接続、フォルダーの移動・名前変更を確認してください。'
+    } else {
+        foreach ($source in $sources) { $issues += @(Get-SourcePreflightIssues $source $healthContext) }
+    }
+    $checkedOutputs = 0
+    foreach ($volume in @(Get-PackVolumeList $Language $scope.pack $false)) {
+        $targetId = Get-TargetIdFromLegacyVolume $volume
+        # 次に書き込むファイルと、前回作ったファイル。名前に日付や一式名が入るため、同じとは限らない。
+        $plannedPath = [IO.Path]::GetFullPath((Join-Path ([string]$paths.outputDir) ([string](Get-PackTargetOutputNaming $structure $Language $scope $volume).outputFileName)))
+        $recordedPath = [string](Get-DataProperty (Get-PackOutputState $structure $Language ([string]$scope.packId) $volume $false) 'outputPdf' '')
+        $isSameFile = [string]::Equals($plannedPath, $recordedPath, [StringComparison]::OrdinalIgnoreCase)
+        if ([IO.File]::Exists($plannedPath)) {
+            $checkedOutputs++
+            if (Test-OutputPdfLocked $plannedPath) {
+                $issues += New-PreflightIssue 'error' 'output-locked' '' '' $targetId ("出力先のPDF「" + [IO.Path]::GetFileName($plannedPath) + "」が閲覧ソフト（EdgeやAcrobatなど）で開かれているため上書き保存できません。") 'PDFを閉じてからもう一度「作成」を押してください。'
+            }
+        }
+        if (-not $isSameFile -and -not [string]::IsNullOrWhiteSpace($recordedPath) -and [IO.File]::Exists($recordedPath)) {
+            $checkedOutputs++
+            if (Test-OutputPdfLocked $recordedPath) {
+                $issues += New-PreflightIssue 'warning' 'output-locked' '' '' $targetId ("前回作成したPDF「" + [IO.Path]::GetFileName($recordedPath) + "」が閲覧ソフトで開かれています。") '次に作るPDFは別のファイル名になるため作成はできます。古い版と取り違えないよう閉じておいてください。'
+            }
+        }
+    }
+    return [ordered]@{
+        ok = $true; apiVersion = 2; packId = [string]$scope.packId; checkedAt = (New-NowIso)
+        sourceCount = $sources.Count; checkedOutputCount = $checkedOutputs
+        errorCount = @($issues | Where-Object { [string]$_.severity -eq 'error' }).Count
+        warningCount = @($issues | Where-Object { [string]$_.severity -eq 'warning' }).Count
+        issues = [object[]]$issues
+    }
+}
+
+# ---- フォルダーを選んですぐ始める ----------------------------------------------------
+function Set-SubmissionFolder([string]$Language, [string]$SubmissionDir) {
+    # 管理データと出力の保存先は、常に利用者ローカルの既定の場所に決める（/api/paths と共通）。
+    $newPaths = Get-DefaultChildPaths $SubmissionDir
+    [void](Initialize-CleanLocalProject $newPaths)
+    Ensure-Package $newPaths -Languages @($Language) | Out-Null
+    $config = Get-AppConfig
+    $config.lastSubmissionDir = [string]$newPaths.submissionDir
+    $config.lastDataDir = [string]$newPaths.dataDir
+    $config.lastOutputDir = [string]$newPaths.outputDir
+    Save-AppConfig $config | Out-Null
+    return $newPaths
+}
+
+function ConvertTo-FolderPackName([string]$SubmissionDir) {
+    # 末尾のフォルダー名を一式名にする。一式名は出力PDFのファイル名にも入るため、ファイル名に
+    # 使えない文字と、名前の型の記号（{ }）は除く。ドライブ直下などで取れなければ日付で付ける。
+    $name = ''
+    try { $name = [string][IO.Path]::GetFileName(([string]$SubmissionDir).Trim().TrimEnd([char[]]@([char]92, [char]47))) } catch { $name = '' }
+    $name = [regex]::Replace($name, '[\\/:*?"<>|{}\x00-\x1f\x7f]+', ' ')
+    $name = [regex]::Replace($name, '\s+', ' ').Trim([char[]]@(' ', '.'))
+    if ($name.Length -gt 60) {
+        $length = 60
+        if ([char]::IsHighSurrogate($name[$length - 1])) { $length-- }
+        $name = $name.Substring(0, $length).Trim([char[]]@(' ', '.'))
+    }
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = '提出資料_' + (Get-Date).ToString('yyyyMMdd') }
+    return $name
+}
+
+function New-FolderNamedPack([string]$Language, [string]$SubmissionDir) {
+    $baseName = ConvertTo-FolderPackName $SubmissionDir
+    $usedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # アーカイブ済みの一式も名前は使用中。重なるときは番号を付ける。
+    foreach ($pack in @(Get-Array (Get-Structure $Language).packs)) { [void]$usedNames.Add(([string](Get-DataProperty $pack 'displayName' '')).Trim()) }
+    $candidateName = $baseName
+    for ($number = 2; $usedNames.Contains($candidateName) -and $number -le 999; $number++) { $candidateName = "$baseName ($number)" }
+    return New-DocumentPack $Language ([pscustomobject]@{ templateId = 'builtin-generic-department-pack'; displayName = $candidateName })
+}
+
+function Start-QuickIntakeFolder([string]$Language, $Request) {
+    $sourceDir = ([string](Get-DataProperty $Request 'sourceDir' '')).Trim().Trim('"').Trim()
+    if ([string]::IsNullOrWhiteSpace($sourceDir)) {
+        if (-not (Get-RequestFlag $Request 'openDialog' $false)) { throw [ArgumentException]::new('資料フォルダーの場所（sourceDir）を指定してください。') }
+        $initialDir = [string](Get-DataProperty $Request 'initialDir' '')
+        if ([string]::IsNullOrWhiteSpace($initialDir)) { $initialDir = [string](Get-Paths).submissionDir }
+        $sourceDir = [string](Select-FolderDialog '原稿フォルダーを選ぶ' $initialDir)
+        if ([string]::IsNullOrWhiteSpace($sourceDir)) { return [ordered]@{ ok = $true; cancelled = $true } }
+    }
+    $usable = $false
+    try { $usable = [IO.Path]::IsPathRooted($sourceDir) -and (Test-Path -LiteralPath $sourceDir -PathType Container) } catch { $usable = $false }
+    if (-not $usable) { throw [ArgumentException]::new('指定されたフォルダーが見つかりません。場所を確認してください。') }
+    # 「D:」は、そのドライブの現在位置ではなく直下のこととして扱う。
+    if ($sourceDir -match '^[A-Za-z]:$') { $sourceDir += '\' }
+    $newPaths = Set-SubmissionFolder $Language $sourceDir
+    $activePacks = @(Get-PublicPackList (Get-Structure $Language) $Language $false)
+    $autoCreated = $false; $packId = ''; $packName = ''
+    if ($activePacks.Count -gt 0) {
+        $chosen = @($activePacks | Sort-Object @{ Expression = { [string](Get-DataProperty $_ 'updatedAt' '') }; Descending = $true } | Select-Object -First 1)[0]
+        $packId = [string]$chosen.packId; $packName = [string]$chosen.displayName
+    } elseif (Get-RequestFlag $Request 'autoCreatePack' $true) {
+        $created = New-FolderNamedPack $Language ([string]$newPaths.submissionDir)
+        $packId = [string]$created.packId; $packName = [string]$created.displayName; $autoCreated = $true
+    }
+    $candidates = [object[]]@(Get-SourceCandidates @('excel','word','pdf','powerpoint') $true)
+    return [ordered]@{
+        ok = $true; cancelled = $false; configured = $true
+        sourceDir = [string]$newPaths.submissionDir; outputDir = [string]$newPaths.outputDir
+        packId = $packId; packName = $packName; autoCreatedPack = $autoCreated
+        scannedAt = (New-NowIso); candidates = $candidates; state = (Get-StatePayload $Language)
     }
 }
 
@@ -9988,7 +11112,7 @@ function Handle-Api($Context) {
             Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; result = $result }); return
         }
         if ($method -eq 'GET' -and $path -eq '/api/v2/state') {
-            Write-JsonResponse $Context 200 (Get-V2StatePayload $language); return
+            Write-JsonResponse $Context 200 (Get-V2StatePayload $language $true); return
         }
         if ($method -eq 'POST' -and $path -eq '/api/diagnostics/run') {
             Write-JsonResponse $Context 200 ([ordered]@{ ok=$true; diagnostics=(Get-SystemDiagnostics $language) }); return
@@ -10088,8 +11212,15 @@ function Handle-Api($Context) {
             $result = Update-PackSettings $language $packId $body
             Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; apiVersion = 2; result = $result; state = (Get-StatePayload $language) }); return
         }
+        if ($method -eq 'POST' -and $path -eq '/api/v2/quick-start-folder') {
+            $body = Read-BodyJson $Context.Request
+            Write-JsonResponse $Context 200 (Start-QuickIntakeFolder $language $body); return
+        }
+        if ($method -eq 'GET' -and $path -eq '/api/v2/sources/preflight') {
+            Write-JsonResponse $Context 200 (Get-SourcePreflight $language ([string]$Context.Request.QueryString['packId'])); return
+        }
         if ($method -eq 'GET' -and $path -eq '/api/v2/source-candidates') {
-            Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; apiVersion = 2; scannedAt = (New-NowIso); candidates = @(Get-SourceCandidates @('excel','word','pdf','powerpoint')) }); return
+            Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; apiVersion = 2; scannedAt = (New-NowIso); candidates = @(Get-SourceCandidates @('excel','word','pdf','powerpoint') $true) }); return
         }
         if ($method -eq 'POST' -and $path -eq '/api/v2/sources/register-batch') {
             $body = Read-BodyJson $Context.Request
@@ -10097,8 +11228,51 @@ function Handle-Api($Context) {
             if ($relativePaths.Count -eq 0) { throw '登録する原稿が選択されていません。' }
             $packId = [string](Get-DataProperty $body 'packId' '')
             if ([string]::IsNullOrWhiteSpace($packId)) { $packId = Get-BuiltinPackId (Require-WorkbookCategory ([string](Get-DataProperty $body 'category' ''))) }
+            # 任意指定が無ければ、登録の結果はこれまでと同じ（配置先は一式の設定どおり、変換はしない）。
+            $autoFallback = Get-RequestFlag $body 'autoFallbackToFirstTarget' $false
+            $batchSheetSelection = ([string](Get-DataProperty $body 'excelSheetSelectionMode' '')).Trim()
+            # 指定が不正なら、1件も登録しないうちに断る。
+            if (-not [string]::IsNullOrWhiteSpace($batchSheetSelection)) { $batchSheetSelection = Normalize-ExcelSheetSelection $batchSheetSelection }
+            if ($autoFallback) {
+                # 変換は登録した順に進み、最初の数字シートはその時点の末尾に入る。チェックを付けた順で
+                # ページの並びが変わらないよう、ファイル名の順に登録する。
+                $orderKeys = [string[]]@($relativePaths | ForEach-Object { Get-FileNameOrderKey $_ })
+                $orderedPaths = [object[]]$relativePaths
+                [Array]::Sort([Array]$orderKeys, [Array]$orderedPaths, [Collections.IComparer][StringComparer]::Ordinal)
+                $relativePaths = $orderedPaths
+            }
+            $knownSourceIds = Get-RegisteredSourceIdMap $language
             $result = Register-SourcesBatch $language $relativePaths $packId ([string](Get-DataProperty $body 'sourceType' ''))
-            Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; apiVersion = 2; result = $result; state = (Get-V2StatePayload $language) }); return
+            $decisions = $null
+            if ([int]$result.registeredCount -gt 0 -and ($autoFallback -or -not [string]::IsNullOrWhiteSpace($batchSheetSelection))) {
+                $decisions = (Set-BatchSourceDefaults $language $packId $result.registered $knownSourceIds $autoFallback $batchSheetSelection).decisions
+            }
+            $registeredIds = [object[]]@($result.registered | ForEach-Object { [string]$_.sourceId })
+            $resolvedTargets = Get-BatchResolvedTargets $language $packId $result.registered $decisions
+            $renderIds = @()
+            if (Get-RequestFlag $body 'autoStartRender' $false) {
+                # 選び直しただけで変換済みの原稿まで作り直さない。
+                $renderIds = @(Get-Array (Get-Structure $language).workbooks | Where-Object { $registeredIds -contains [string]$_.workbookId -and -not (Test-WorkbookRenderIsCurrent $_) } | ForEach-Object { [string]$_.workbookId })
+            }
+            $render = Start-RenderForResponse $language $renderIds
+            Write-JsonResponse $Context 200 ([ordered]@{
+                ok = $true; apiVersion = 2; result = $result
+                registeredSourceIds = $registeredIds; resolvedTargets = $resolvedTargets
+                jobId = [string]$render.jobId; job = $render.job; renderStarted = [bool]$render.started; renderMessage = [string]$render.message
+                state = (Get-V2StatePayload $language $true)
+            }); return
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/v2/sources/switch-sheet-mode') {
+            $body = Read-BodyJson $Context.Request
+            $switched = Switch-SourceSheetSelection $language $body
+            $renderIds = @()
+            if (Get-RequestFlag $body 'autoStartRender' $true) { $renderIds = @([string]$switched.sourceId) }
+            $render = Start-RenderForResponse $language $renderIds
+            Write-JsonResponse $Context 200 ([ordered]@{
+                ok = $true; apiVersion = 2; sourceId = [string]$switched.sourceId; excelSheetSelectionMode = [string]$switched.excelSheetSelectionMode
+                jobId = [string]$render.jobId; job = $render.job; renderStarted = [bool]$render.started; renderMessage = [string]$render.message
+                state = (Get-StatePayload $language)
+            }); return
         }
         if ($method -eq 'POST' -and $path -eq '/api/v2/sources/unregister') {
             $body = Read-BodyJson $Context.Request
@@ -10127,7 +11301,24 @@ function Handle-Api($Context) {
             $body = Read-BodyJson $Context.Request
             $sourceId = [Uri]::UnescapeDataString([string]$matches[1])
             $updated = Update-SourceMetadata $language $sourceId $body
-            Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; source = $updated; state = (Get-StatePayload $language) }); return
+            $response = [ordered]@{ ok = $true; source = $updated }
+            if (Get-RequestFlag $body 'autoStartRender' $false) {
+                $render = Start-RenderForResponse $language @($sourceId)
+                $response['jobId'] = [string]$render.jobId; $response['job'] = $render.job
+                $response['renderStarted'] = [bool]$render.started; $response['renderMessage'] = [string]$render.message
+            }
+            $response['state'] = Get-StatePayload $language
+            Write-JsonResponse $Context 200 $response; return
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/v2/items/assign-unassigned') {
+            $body = Read-BodyJson $Context.Request
+            $assigned = Move-UnassignedPagesToTarget $language $body
+            Write-JsonResponse $Context 200 ([ordered]@{
+                ok = $true; apiVersion = 2
+                movedCount = [int]$assigned.movedCount; movedPageIds = [object[]]@($assigned.movedPageIds); skippedExcludedCount = [int]$assigned.skippedExcludedCount
+                targetId = [string]$assigned.targetId; targetName = [string]$assigned.targetName; snapshotId = [string]$assigned.snapshotId
+                result = $assigned; state = (New-PackMutationState $language ([string](Get-DataProperty $body 'packId' (Get-DataProperty $body 'category' ''))))
+            }); return
         }
         if ($method -eq 'POST' -and $path -eq '/api/v2/items/reorder') {
             $body = Read-BodyJson $Context.Request
@@ -10307,7 +11498,7 @@ function Handle-Api($Context) {
             # ConvertTo-Json が "files":{} を返す。受け取った画面は asArray() で
             # 要素1件と数え、原稿が0件のときだけ出るはずの案内
             # (「サブフォルダーの中は探しません」)へ決して到達しなかった。
-            $sourceFiles = Get-SourceCandidates @('excel','word','pdf','powerpoint')
+            $sourceFiles = Get-SourceCandidates @('excel','word','pdf','powerpoint') $true
             if ($null -eq $sourceFiles) { $sourceFiles = @() }
             Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; scannedAt = (New-NowIso); files = $sourceFiles }); return
         }
@@ -10332,7 +11523,7 @@ function Handle-Api($Context) {
             # /api/submission-files と同じ空配列の展開が起きる。こちらが「フォルダーを
             # 選ぶ」を押した人が通る主経路で、原稿0件のフォルダーを選ぶと files が
             # {} になり、画面側は1件と数えて再取得(loadFilesSilently)も飛ばしていた。
-            $selectedFiles = Get-SourceCandidates @('excel','word','pdf','powerpoint')
+            $selectedFiles = Get-SourceCandidates @('excel','word','pdf','powerpoint') $true
             if ($null -eq $selectedFiles) { $selectedFiles = @() }
             Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; paths = $newPaths; path = [string]$newPaths.submissionDir; migration = $migration; state = (Get-StatePayload $language); scannedAt = (New-NowIso); files = $selectedFiles }); return
         }
@@ -10365,16 +11556,9 @@ function Handle-Api($Context) {
             # 指定して、複数利用者の状態が再び混ざる経路を残さない。
             $requestedSubmissionDir = ([string]$body.submissionDir).Trim()
             if ([string]::IsNullOrWhiteSpace($requestedSubmissionDir) -or -not (Test-Path -LiteralPath $requestedSubmissionDir -PathType Container)) {
-                throw '入力した原稿フォルダが見つかりません。場所を確認するか、「フォルダを選ぶ」を使用してください。'
+                throw '指定されたフォルダーが見つかりません。場所を確認してください。'
             }
-            $newPaths = Get-DefaultChildPaths $requestedSubmissionDir
-            $migration = Initialize-CleanLocalProject $newPaths
-            Ensure-Package $newPaths -Languages @($language)
-            $config = Get-AppConfig
-            $config.lastSubmissionDir = [string]$newPaths.submissionDir
-            $config.lastDataDir = [string]$newPaths.dataDir
-            $config.lastOutputDir = [string]$newPaths.outputDir
-            Save-AppConfig $config
+            $newPaths = Set-SubmissionFolder $language $requestedSubmissionDir
             Write-JsonResponse $Context 200 ([ordered]@{ ok = $true; paths = $newPaths }); return
         }
         if ($method -eq 'POST' -and $path -eq '/api/workbooks/register-batch') {
@@ -10443,11 +11627,11 @@ function Handle-Api($Context) {
                     $results += $r
                 } catch {
                     $msg = $_.Exception.Message
-                    $userMsg = ConvertTo-UserRenderError $msg
                     $att = Get-LastRenderAttemptFor $id
                     $errorDetail = Get-ErrorDetail $_
+                    $failure = Get-SourceRenderFailure $language $id $msg $errorDetail
                     Set-WorkbookRenderError $language $id $msg $errorDetail ([string]$att.snapshotId) ([string]$att.hash)
-                    $results += [ordered]@{ ok = $false; workbookId = $id; error = $msg; userError = $userMsg; detail = $errorDetail }
+                    $results += [ordered]@{ ok = $false; workbookId = $id; code = [string]$failure.code; error = [string]$failure.message; userError = [string]$failure.message; detail = $errorDetail }
                 }
             }
             $hasErrors = $false
@@ -10613,7 +11797,10 @@ function Handle-Api($Context) {
             })
             return
         }
-        Write-JsonResponse $Context 500 ([ordered]@{ ok = $false; error = $_.Exception.Message; detail = (Get-ErrorDetail $_) })
+        # 主メッセージに例外の生の文面を出さない。原文は detail に残す。もともと画面向けに
+        # 書かれたメッセージは、そのまま返る。
+        $failure = ConvertTo-HumanFriendlyError $_ $(if ($path -match '^/api/(?:final|v2/outputs)/') { 'output' } else { 'general' })
+        Write-JsonResponse $Context 500 ([ordered]@{ ok = $false; code = [string]$failure.code; error = [string]$failure.message; detail = [string]$failure.technicalDetail })
     }
 }
 
@@ -13286,6 +14473,8 @@ function ConvertTo-NormalizedLayoutSnapshotPage($Page, [string[]]$AllowedVolumes
         numberingMode = $numberingMode
         numberingManual = [bool](Get-DataProperty $Page 'numberingManual' $false)
         pageRange = $range
+        # この項目が無い古い履歴では $null。復元時に今の印をそのまま残す。
+        excludedByUser = $(if (Test-ConfigHasKey $Page 'excludedByUser') { [bool](Get-DataProperty $Page 'excludedByUser' $false) } else { $null })
     }
 }
 
@@ -13324,6 +14513,7 @@ function Save-LayoutSnapshot([string]$Language, [string]$PackIdOrCategory, [stri
                 numberingMode = [string](Get-DataProperty $p 'numberingMode' 'visible')
                 numberingManual = [bool](Get-DataProperty $p 'numberingManual' $false)
                 pageRange = Get-DataProperty $p 'pageRange' $null
+                excludedByUser = [bool](Get-DataProperty $p 'excludedByUser' $false)
             }
         }
         if ($pages.Count -eq 0) { return '' }
@@ -13460,6 +14650,8 @@ function Restore-LayoutSnapshot([string]$Language, [string]$PackIdOrCategory, [s
             Set-NoteProperty $p 'numberingMode' ([string]$sp.numberingMode)
             Set-NoteProperty $p 'numberingManual' ([bool]$sp.numberingManual)
             Set-NoteProperty $p 'pageRange' (Get-DataProperty $sp 'pageRange' $null)
+            if ([string]$sp.volume -ne 'none') { Set-NoteProperty $p 'excludedByUser' $false }
+            elseif ($null -ne $sp.excludedByUser) { Set-NoteProperty $p 'excludedByUser' ([bool]$sp.excludedByUser) }
             Set-NoteProperty $p 'updatedAt' (New-NowIso)
             $n++
         }
@@ -16191,7 +17383,7 @@ function Invoke-FinalBuildTransaction([string]$Language, [string]$Category, [str
                 if (Test-Path -LiteralPath $outPath) {
                     $f = $null
                     try { $f = [IO.File]::Open($outPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-                    catch { throw "出力先の提出用PDFが開かれているため上書きできません: $outName" }
+                    catch { throw [IO.IOException]::new("出力先の提出用PDFが開かれているため上書きできません: $outName", $_.Exception) }
                     finally { if ($f) { $f.Dispose() } }
                 }
             }

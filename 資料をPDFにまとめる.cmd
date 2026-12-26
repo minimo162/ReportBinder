@@ -11,7 +11,9 @@ if not exist "%RB_LAUNCHER%" (
 )
 if not exist "%RB_POWERSHELL%" set "RB_POWERSHELL=powershell.exe"
 
-start "" /b "%RB_POWERSHELL%" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%RB_LAUNCHER%"
+rem launch.ps1 prints the startup message here and returns once the browser is open.
+rem The app itself runs in a separate hidden process, so no window is left behind.
+start "" /b /wait "%RB_POWERSHELL%" -NoProfile -ExecutionPolicy Bypass -File "%RB_LAUNCHER%"
 if errorlevel 1 (
   echo ReportBinder could not be started.
   if not "%RB_NO_PAUSE%"=="1" pause

@@ -48,6 +48,7 @@ const env = {
   finalPreflightCheckedAt: '',
   state: { finalReadiness: {} },
   activePackRecord: () => null,
+  sourcePreflightChecks: () => overrides.preflight || [],
   activePackId: 'pack1',
   activePreset: 'pack1',
 };
@@ -64,6 +65,18 @@ const { volumeReadiness, targetItemCount, targetReadinessPending, renderFinalPre
 const target = (targetId, required = true) => ({ targetId, displayName: targetId, required });
 const entry = (targetId, ready, required = true) => ({ target: target(targetId, required), volume: targetId, ready });
 const targetCheck = result => result.checks.find(check => check.label === '出力先');
+
+// ---- 作成前の点検（前のPDFを開いたまま等）は一覧に出る。警告だけなら作成は止めない ----
+{
+  overrides.preflight = [{ label: '前に作ったPDF', state: 'attention', soft: true, detail: '開いています', view: 'final', recheck: true }];
+  const soft = renderFinalPreflight([]);
+  assert.equal(soft.ready, false);
+  assert.equal(soft.hardProblemCount, 0);
+  overrides.preflight = [{ label: '前に作ったPDF', state: 'danger', soft: false, detail: '開いています', view: 'final', recheck: true }];
+  assert.equal(renderFinalPreflight([]).hardProblemCount, 1);
+  assert.ok(elements['final-preflight-list'].innerHTML.includes('data-preflight-recheck'));
+  overrides.preflight = null;
+}
 
 // ---- itemCount の読み方 ----
 assert.equal(targetItemCount({ pageCount: 0, snapshot: { itemCount: 3 } }), 3, 'readiness の snapshot.itemCount を使う');
@@ -236,7 +249,7 @@ async function readinessHarness() {
     activeView: 'final',
     renderGlobalHeader() {}, renderNavBadges() {}, renderStepBar() {}, renderFinalOverview() {}, renderVolumeLinks() {},
     renderSpreadBoardIfVisible() {},
-    loadFinalArchives: () => Promise.resolve(), loadPackReview: () => Promise.resolve(),
+    loadFinalArchives: () => Promise.resolve(), loadPackReview: () => Promise.resolve(), loadSourcePreflight: () => Promise.resolve(),
   };
   const names = Object.keys(env);
   const factory = new Function(...names, [
