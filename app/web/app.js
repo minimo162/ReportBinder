@@ -347,9 +347,9 @@ function fileListScanSuffix() {
   const formatted = formatDateTimeWithSeconds(availableFilesScannedAt);
   return formatted === '—' ? '' : ` ・ 一覧更新 ${formatted.slice(11)}`;
 }
-function setFileSelectionSummary(total, selected) {
+function setFileSelectionSummary(total) {
   const summary = $('file-selection-summary');
-  if (summary) summary.textContent = `${total}件中 ${selected}件を選択${fileListScanSuffix()}`;
+  if (summary) summary.textContent = `${total}件${fileListScanSuffix()}`;
 }
 function workbookDisplayName(w) { return String(w?.displayName || w?.fileName || w?.relativePath || w?.workbookId || '').trim() || '原稿'; }
 function fileDisplayName(f) { return String(f?.fileName || f?.relativePath || '').trim() || '原稿'; }
@@ -367,7 +367,10 @@ function escapeAttr(s) { return escapeHtml(s).replace(/`/g, '&#96;'); }
 
 function asArray(value) {
   if (value == null) return [];
-  return Array.isArray(value) ? value : [value];
+  if (Array.isArray(value)) return value;
+  // PowerShell は空の一覧を {} で返すことがある。1件と数えると、中身の無い行を描いてしまう。
+  if (typeof value === 'object' && Object.prototype.toString.call(value) === '[object Object]' && Object.keys(value).length === 0) return [];
+  return [value];
 }
 function normalizeStatePayload(payload) {
   const p = payload || {};
@@ -517,7 +520,7 @@ function iconUse(id, cls='') { return `<svg class="icon ${cls}" aria-hidden="tru
 
 function statusLabel(s) {
   return ({
-    missing:'ファイルなし', new:'PDF未作成', rendering:'PDF作成中', 'rendered-unchecked':'PDF済み', confirmed:'PDF済み',
+    missing:'ファイル欠損', new:'PDF未作成', rendering:'PDF作成中', 'rendered-unchecked':'PDF済み', confirmed:'PDF済み',
     'excel-updated':'更新あり', 'source-updated':'更新あり', rejected:'差し戻し', finalized:'完了', rendered:'PDF済み', stale:'更新あり',
     'not-rendered':'PDF未作成', 'render-error':'作成エラー', 'needs-rebuild':'再出力待ち', built:'出力済み', 'not-built':'未出力'
   })[s] || (s || '未設定');
@@ -545,7 +548,7 @@ function isLatestPdfWorkbook(w) {
   return true;
 }
 function latestPdfStatusForWorkbook(w) {
-  return isLatestPdfWorkbook(w) ? badge('変換PDFは最新', 'neutral') : badge('変換PDF作成が必要', 'attention');
+  return isLatestPdfWorkbook(w) ? '' : badge('未変換', 'attention');
 }
 
 function latestPdfDetailForWorkbook(w) {
@@ -555,10 +558,10 @@ function latestPdfDetailForWorkbook(w) {
 }
 function pdfStatusForPage(p) {
   const wb = getWorkbook(p?.workbookId);
-  if (wb && !isLatestPdfWorkbook(wb)) return badge('変換PDF作成が必要', 'attention');
+  if (wb && !isLatestPdfWorkbook(wb)) return badge('未変換', 'attention');
   if (p.status === 'render-error') return badge('作成エラー', 'danger');
-  if (p.contentPdf) return badge('変換PDFは最新', 'neutral');
-  return badge('変換PDF作成が必要', 'attention');
+  if (p.contentPdf) return '<span class="caption">変換済み</span>';
+  return badge('未変換', 'attention');
 }
 
 function pagePreviewAvailable(p) {
@@ -576,7 +579,7 @@ function pagePdfSubtext(p) {
 const SERVER_GONE_MESSAGE = '「資料をPDFにまとめる.cmd」をもう一度開くと、続きから再開できます。作業内容は保存されています。新しい画面が開いたら、この画面は閉じてください。（30分間操作がないと自動で終了します）';
 function userFriendlyError(message) {
   const text = String(message || '');
-  const raw = text.length > 300 ? text.slice(0, 300) + '…' : text;
+  const raw = text.length > 300 ? text.slice(0, 300) + '（以下省略）' : text;
   if (/structure\.json|登録情報を安全に読み込めません|不完全な登録情報/i.test(text)) {
     return '作業データを読み込めませんでした。原稿ファイルは変更されていません。別の資料フォルダーを選ぶか、ReportBinderを終了してもう一度開いてください。';
   }
@@ -636,7 +639,12 @@ function showMessage(type, title, message, detail, actions=[], autoHideMs=null) 
     return;
   }
   if (!box) return;
-  box.className = `notice ${type || ''}`;
+  // 画面の知らせは、あとから開いた窓の背後に回す。窓を開いたまま出す知らせ（取り消しや入力の
+  // 誤り）だけは、窓の手前に出さないと気づけない。
+  const overModal = !!document.querySelector('.modal:not(.hidden),.diff-modal:not(.hidden)');
+  // 進捗パネルが消えても位置は変えない（押そうとしたボタンが動くため）。
+  const aboveProgress = !!document.querySelector('#progress-panel:not(.hidden)');
+  box.className = `notice ${type || ''}${overModal ? ' over-modal' : ''}${aboveProgress ? ' above-progress' : ''}`;
   box.classList.remove('hidden','fade-out');
   $('notice-title').textContent = title || '';
   $('notice-message').style.whiteSpace = 'pre-line';
@@ -832,22 +840,26 @@ function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 // 進捗パネル全体をライブ領域にすると、0.85秒ごとのポーリング更新が読み上げキューを
 // 埋め尽くし、他の要素を読めなくする。節目だけを専用のライブ領域へ流す。
 let lastProgressAnnounceKey = '';
+// 進捗パネルは原稿の変換と提出用PDFの作成で共用する。変換が終わっただけの段階で
+// 「PDF作成が完了」と出すと、提出用PDFまでできたと読めるため、作業の名前を分ける。
+function progressWorkLabel() { return activeFinalJobId ? '提出用PDFの作成' : '原稿のPDF変換'; }
 function announceProgressMilestone(pct, status, terminal, total, done) {
   const box = $('progress-announce');
   if (!box) return;
   let key = '', text = '';
+  const work = progressWorkLabel();
   if (terminal) {
     key = `terminal:${status}`;
-    text = status === 'cancelled' ? 'PDF作成を中止しました。'
-      : status === 'completed' ? 'PDF作成が完了しました。'
-      : (status === 'completed-with-errors' || status === 'failed') ? 'PDF作成が終わりました。確認が必要な項目があります。'
-      : 'PDF作成が完了しました。';
+    text = status === 'cancelled' ? `${work}を中止しました。`
+      : status === 'completed' ? `${work}が完了しました。`
+      : (status === 'completed-with-errors' || status === 'failed') ? `${work}が終わりました。確認が必要な項目があります。`
+      : `${work}が完了しました。`;
   } else {
     const step = Math.floor(Math.max(0, pct) / 25) * 25;
     key = `step:${step}`;
     text = step <= 0
-      ? 'PDF作成を開始しました。'
-      : (total ? `PDF作成中、${step}パーセント。${Math.min(done, total)} / ${total}件。` : `PDF作成中、${step}パーセント。`);
+      ? `${work}を開始しました。`
+      : (total ? `${work}中、${step}パーセント。${Math.min(done, total)} / ${total}件。` : `${work}中、${step}パーセント。`);
   }
   if (key === lastProgressAnnounceKey) return;
   lastProgressAnnounceKey = key;
@@ -855,10 +867,11 @@ function announceProgressMilestone(pct, status, terminal, total, done) {
 }
 function updateDocumentTitle(status, pct) {
   const base = 'ReportBinder';
-  if (status === 'completed') document.title = `完了 - ${base}`;
+  const work = progressWorkLabel();
+  if (status === 'completed') document.title = `${work}が完了 - ${base}`;
   else if (status === 'completed-with-errors' || status === 'failed') document.title = `PDFにできない原稿があります - ${base}`;
   else if (status === 'cancelled') document.title = `中止 - ${base}`;
-  else document.title = `(${pct}%) PDF作成中 - ${base}`;
+  else document.title = `(${pct}%) ${work}中 - ${base}`;
 }
 function resetDocumentTitle() { document.title = 'ReportBinder'; }
 function updateProgressPanel(job) {
@@ -872,19 +885,20 @@ function updateProgressPanel(job) {
   const total = Math.max(0, Number(job.total || 0));
   const done = Math.max(0, Number(job.completed || 0) + Number(job.failed || 0));
   const checking = status === 'waiting' || status === 'missing' || job.transient || job.transientMissing;
+  const work = progressWorkLabel();
   $('progress-title').textContent = status === 'cancelled'
-    ? 'PDF作成を中止しました'
+    ? `${work}を中止しました`
     : status === 'completed'
-    ? 'PDF作成が完了しました'
+    ? `${work}が完了しました`
     : (status === 'completed-with-errors' || status === 'failed'
-      ? 'PDF作成を確認してください'
-      : (checking ? 'PDF作成を確認中' : 'PDF作成中'));
+      ? `${work}を確認してください`
+      : (checking ? `${work}の状況を確認中` : `${work}中`));
   panel.style.setProperty('--progress', `${pct}%`);
   $('progress-percent').textContent = `${pct}%`;
   const countLabel = $('progress-count-label');
   // 原稿ごとに重さが違い、残り時間の見積もりは当たらない。終わった件数だけを出す。
   const finished = ['completed', 'completed-with-errors', 'failed', 'cancelled'].includes(status);
-  if (countLabel) countLabel.textContent = total ? `${Math.min(done, total)} / ${total} 件${finished ? '' : 'を変換中…'}` : '';
+  if (countLabel) countLabel.textContent = total ? `${Math.min(done, total)} / ${total} 件${finished ? '' : 'を変換中'}` : '';
   // 会議中はタブしか見えない。タイトルに進捗を出すのがいちばん安く効く。
   updateDocumentTitle(status, pct);
   $('progress-fill').style.width = `${pct}%`;
@@ -908,11 +922,25 @@ function updateProgressPanel(job) {
     cancelButton.textContent = requested ? '中止を受け付けました' : 'PDF作成を中止';
   }
   panel.classList.toggle('indeterminate', (checking || pct <= 0) && !terminal);
+  panel.classList.toggle('running', !terminal);
+  $('notice')?.classList.add('above-progress');
+  if (renderJobActive) syncRenderProgressButtons();
   panel.classList.remove('hidden');
+}
+// 押したボタンの文字が変わらないと、固まったように見える。ボタンにも終わった件数を出す。
+function renderJobProgressText() {
+  const job = activeRenderJobStatus || {}, total = Math.max(0, Number(job.total || 0));
+  const done = Math.min(total, Math.max(0, Number(job.completed || 0) + Number(job.failed || 0)));
+  return total ? `PDFに変換中（${done} / ${total}件）` : 'PDFに変換中';
+}
+function syncRenderProgressButtons() {
+  const text = renderJobProgressText(), register = $('register-selected-btn');
+  setTextIfChanged($('render-selected-btn'), text);
+  if (register?.classList.contains('busy')) setTextIfChanged(register, text);
 }
 function hideProgressPanel() {
   const panel = $('progress-panel');
-  if (panel) panel.classList.add('hidden');
+  if (panel) { panel.classList.add('hidden'); panel.classList.remove('running'); }
   resetDocumentTitle();
   lastProgressAnnounceKey = '';
   const box = $('progress-announce');
@@ -1138,6 +1166,8 @@ let finalReadinessRetryDelayMs = 1200;
 // the data was identical, so the page visibly redrew ~250ms after it appeared.
 // Keep signatures off the DOM (a dataset attribute would carry the whole HTML).
 const renderSignatures=new WeakMap();
+// 読み込み中の見た目はこの1種類だけにする。
+function skeletonHtml(label){return `<div class="ui-skeleton" role="status"><span class="sr-only">${escapeHtml(label)}</span><i></i><i></i><i></i></div>`;}
 function setHtmlIfChanged(el, html){
   if(!el)return false;
   if(renderSignatures.get(el)===html)return false;
@@ -1204,7 +1234,8 @@ async function loadFinalPanels(options = {}){
     const panels=Promise.allSettled([
       loadFinalReadiness({render:false}),
       loadFinalArchives(),
-      loadPackReview({render:false}),
+      // 確認の記録は届いた時点で描く。出力先や原稿の確認が終わるまで「状態を確認中」を残さない。
+      loadPackReview(),
       loadSourcePreflight()
     ]).finally(()=>{if(finalPanelsInFlight===panels)finalPanelsInFlight=null;});
     finalPanelsInFlight=panels;
@@ -1462,7 +1493,6 @@ function renderAll(options={}) {
   renderGlobalHeader();
   renderStepBar();
   renderNavBadges();
-  renderSummary();
   renderDashboardOverview();
   renderFolderOverview();
   renderPageOverview();
@@ -1482,16 +1512,8 @@ function renderAll(options={}) {
     showMessage('danger', '保存された作業内容を読み込めません', userFriendlyError(state.structureLoadError), state.structureLoadError);
     return;
   }
-  const errors = Number(state.summary?.renderErrors || 0);
-  if (!configured()) hideErrorPanel();
-  else if (errors > 0) {
-    // 数字シートが無いだけの原稿は、その行に案内と解決ボタンを出す。赤いエラーにはしない。
-    const recent = asArray(state.recentErrors).filter(e => !isNoNumericSheetsError(e));
-    const first = recent[0];
-    if (!first && asArray(state.recentErrors).length) hideErrorPanel();
-    else showMessage('danger', 'PDFにできない原稿があります', first?.message || `${errors}件の原稿をPDFにできませんでした。`, recent,
-      [{label:'動作環境を診断',primary:true,handler:()=>runSystemDiagnostics($('run-diagnostics-btn'))},{label:'原稿を確認',view:'excel'}], 0);
-  } else hideErrorPanel();
+  // PDFにできなかった原稿は、その原稿の行だけに理由と直し方を出す。ここは通信断など全体のエラー専用。
+  hideErrorPanel();
 }
 
 function renderPathInputs() {
@@ -1512,8 +1534,10 @@ function renderGlobalHeader() {
   document.body.classList.toggle('has-active-pack',hasPack);
   document.body.classList.toggle('is-configured',configured());
   $('source-first-run')?.classList.toggle('hidden',configured());
+  renderWelcomePacks();
   if (!el) return;
-  el.classList.toggle('hidden',!hasPack);
+  // 残っている作業は「次にやること」で伝える。ここは全部できているときだけ出す。
+  el.classList.toggle('hidden',!hasPack||!finalIsComplete());
   if(!hasPack){el.innerHTML='';el.removeAttribute('aria-label');return;}
   const unresolved=unresolvedPageCount();
   const statusText=unresolved?`出力先が決まっていないページ ${unresolved}`:agg.text;
@@ -1527,6 +1551,14 @@ function renderGlobalHeader() {
   el.dataset.viewShortcut = unresolved ? 'pages' : 'final';
   el.innerHTML = `${dot}<span class="global-status-label">${label}</span>${escapeHtml(statusText.replace(/^提出用PDF(?:は|の)?/,'').trim())}`;
   el.setAttribute('aria-label',statusText.startsWith(label)?statusText:`${label} ${statusText}`);
+}
+// 前に作った一式が残っていれば、最初の画面から直接開けるようにする。
+function renderWelcomePacks(){
+  const box=$('welcome-packs');if(!box)return;
+  const packs=configured()?[]:asArray(state?.packs).filter(pack=>pack?.packId&&pack.workflowAvailable&&!pack.archived).slice(0,5);
+  box.classList.toggle('hidden',!packs.length);
+  if(!setHtmlIfChanged(box,packs.length?`<h3>前に作った一式</h3>${packs.map(pack=>`<button class="pack-progress-row" type="button" data-welcome-pack="${escapeAttr(pack.packId)}"><span class="pack-progress-main"><strong>${escapeHtml(pack.displayName||pack.packId)}</strong></span>${iconUse('i-chevron-right')}</button>`).join('')}`:''))return;
+  box.querySelectorAll('[data-welcome-pack]').forEach(button=>button.addEventListener('click',()=>applyPresetSelection(String(button.dataset.welcomePack||''))));
 }
 const PACK_FREE_VIEWS=['dashboard','excel'];
 function renderPackRequiredState(){
@@ -1566,11 +1598,10 @@ function stepSummaries() {
   const assigned=pagesForActivePreset().filter(p=>!isUnassignedPage(p)).length;
   const waitingFiles=configured()?visibleUnregisteredFiles(availableFiles).length:0;
   const items=activeReadinessItems(),blocked=items.some(item=>asArray(item.ready.blockers).length>0),agg=aggregateFinalState();
-  const excel=!configured()?'資料フォルダーを選びます'
-    :workbooks.length===0?(waitingFiles?`資料が ${waitingFiles}件あります`:'まとめる資料を取り込みます')
-    :needs?`${workbooks.length}件のうち ${needs}件がまだPDFになっていません`:`${workbooks.length}件すべてPDFになりました`;
-  const pages=assigned?`提出用PDFに ${assigned}ページ`:'ページを見ながら並べます';
-  const final=!assigned?'1冊にまとめて保存します':items.length===0?'状態を確かめています':blocked?'まだ作成できません':finalIsComplete()?'作成済みです':agg.state==='needs-rebuild'?'作り直しが必要です':'すぐ作成できます';
+  // 件数とページ数だけを静かに添える。残りの作業は横の件数が伝える。
+  const excel=!configured()?'':workbooks.length?`${workbooks.length}件`:waitingFiles?`未取り込み ${waitingFiles}件`:'';
+  const pages=assigned?`${assigned}ページ`:'';
+  const final=!assigned||!items.length||blocked?'':finalIsComplete()?'作成済み':agg.state==='needs-rebuild'?'作り直しが必要':'';
   return {excel,pages,final};
 }
 function renderStepBar() {
@@ -1595,25 +1626,9 @@ function renderStepBar() {
 function renderNavBadges() {
   const needs=workbooksForActivePreset().filter(w=>!isLatestPdfWorkbook(w)).length;
   const unresolved=unresolvedPageCount();
-  const excel=$('nav-excel-count'); if(excel){setTextIfChanged(excel,`あと ${needs}件`);excel.classList.toggle('hidden',needs===0);}
-  const pages=$('nav-pages-count'); if(pages){setTextIfChanged(pages,`出力先が未定 ${unresolved}`);pages.classList.toggle('hidden',unresolved===0);}
+  const excel=$('nav-excel-count'); if(excel){setTextIfChanged(excel,`未変換 ${needs}件`);excel.classList.toggle('hidden',needs===0);}
+  const pages=$('nav-pages-count'); if(pages){setTextIfChanged(pages,`未振り分け ${unresolved}ページ`);pages.classList.toggle('hidden',unresolved===0);}
 }
-
-function renderSummary() {
-  const summaryEl = $('summary'); if (!summaryEl) return;
-  const workbooks=workbooksForActivePreset(); const pages=pagesForActivePreset();
-  const needsPdf=workbooks.filter(w=>!isLatestPdfWorkbook(w)).length;
-  const cards=[
-    {label:'取り込んだ原稿',value:workbooks.length,unit:'件'},
-    {label:'PDFになった原稿',value:workbooks.length-needsPdf,unit:'件'},
-    {label:'これからPDFにする原稿',value:needsPdf,unit:'件',cls:needsPdf?'attention':''},
-    {label:'提出用PDFに入るページ',value:pages.filter(p=>!isUnassignedPage(p)).length,unit:'ページ'}
-  ];
-  // 一式の名前は上部の名札と「最近の状況」に出ている。4つの数字それぞれに同じ名前を
-  // 繰り返すと数字が埋もれるので、ここでは数字と、対応が要るかどうかだけを出す。
-  summaryEl.innerHTML=cards.map(c=>`<article class="stat-card ${c.cls||''}"><div class="stat-label">${escapeHtml(c.label)}</div><div class="stat-value">${c.value}<span class="stat-unit">${escapeHtml(c.unit)}</span></div></article>`).join('');
-}
-
 
 function renderDashboardOverview() {
   const workbooks=workbooksForActivePreset(); const pages=pagesForActivePreset();
@@ -1623,30 +1638,21 @@ function renderDashboardOverview() {
   const unassigned=unresolvedPageCount(); const agg=aggregateFinalState();
   const onboarding=$('dashboard-onboarding');if(onboarding)onboarding.classList.toggle('hidden',configured()&&!!activePackRecord()&&workbooks.length>0);
   const hasPack=!!activePackRecord();
-  $('summary')?.classList.toggle('hidden',!hasPack||workbooks.length===0);
   $('dashboard-pack-progress')?.classList.toggle('hidden',!hasPack);
-  $('dashboard-recent')?.classList.toggle('hidden',!hasPack);
+  // 「次にやること」は、作業が残っているときだけ出す。
+  $('dashboard-next')?.classList.toggle('hidden',hasPack&&workbooks.length>0&&finalIsComplete()&&!needsPdf&&!blockers.length&&!unassigned);
   const title=$('dashboard-next-title'), caption=$('dashboard-next-caption'), action=$('dashboard-action-btn');
   if(title&&caption&&action){
-    const set=(heading,text,label,kind)=>{title.textContent=heading;caption.textContent=text;action.textContent=label;action.dataset.dashboardAction=kind;};
-    if(!configured())set('まとめたい資料が入ったフォルダーを選びます','フォルダーの中のExcel・Word・PowerPoint・PDFを見つけます。元の資料は動かしません。','資料フォルダーを選んで始める','folder');
+    const set=(heading,text,label,kind)=>{title.textContent=heading;caption.textContent=text;caption.hidden=!text;action.textContent=label;action.dataset.dashboardAction=kind;};
+    if(!configured())set('まとめたい資料が入ったフォルダーを選びます','元の資料は書き換えません。','資料フォルダーを選んで始める','folder');
     else if(!hasPack||workbooks.length===0)set('まとめる資料を取り込みます',hasPack?`「${presetLabel()}」に入れる資料を選んで、PDFにします。`:'フォルダーの中の資料を選んで、PDFにします。','1. 原稿をそろえる へ','excel');
-    else if(needsPdf>0)set(`${needsPdf}件の原稿がまだPDFになっていません`,'原稿の最新の内容でPDFを作ります。','1. 原稿をそろえる へ','excel');
+    else if(needsPdf>0)set(`${needsPdf}件の原稿がまだPDFになっていません`,'','1. 原稿をそろえる へ','excel');
     else if(blockers.length>0)set('提出用PDFをまだ作成できません',blockers[0]?.message||'原稿の状態を確認してください。','原因と直し方を見る','final');
-    else if(unassigned>0)set(`出力先が決まっていないページが ${unassigned}ページあります`,'提出用PDFに入れるかどうかを決めます。','2. 順番とページを整える へ','pages');
-    else if(agg.state==='not-built')set('提出用PDFを作成できます','中身を確かめて、1冊のPDFとして保存します。','3. 提出用PDFをつくる へ','final');
+    else if(unassigned>0)set(`出力先が決まっていないページが ${unassigned}ページあります`,'','2. 順番とページを整える へ','pages');
+    else if(agg.state==='not-built')set('提出用PDFを作成できます','','3. 提出用PDFをつくる へ','final');
     else if(['needs-rebuild','output-missing'].includes(agg.state))set(agg.state==='output-missing'?'前に作った提出用PDFが見つかりません':'提出用PDFの作り直しが必要です',agg.state==='output-missing'?'移動または削除されています。もう一度作成してください。':'作成したあとに、原稿かページの順番が変わっています。','3. 提出用PDFをつくる へ','final');
     else set('提出用PDFはできあがっています','原稿もページの順番も、作成したときのままです。','完成したPDFを確かめる','final');
   }
-  const cat=$('dashboard-category-summary');if(cat)cat.textContent=activePackRecord()?`${presetLabel()}・原稿 ${workbooks.length}件`:'';
-  const activity=$('dashboard-activity');if(!activity)return;
-  const rows=[...workbooks].sort((a,b)=>String(latestWorkbookStamp(b)).localeCompare(String(latestWorkbookStamp(a)))).slice(0,5).map(w=>{
-    if(String(w.status||'')==='render-error')return{text:isNoNumericSheetsSource(w)?`${workbookDisplayName(w)} に半角数字名のシート（1, 2 など）がありませんでした`:`${workbookDisplayName(w)} をPDFにできませんでした`,badge:isNoNumericSheetsSource(w)?'シートを選ぶ':'作成エラー',cls:isNoNumericSheetsSource(w)?'attention':'danger',time:latestWorkbookStamp(w)};
-    if(isLatestPdfWorkbook(w))return{text:`${workbookDisplayName(w)} をPDFにしました`,badge:'作成済み',cls:'neutral',time:w.lastRenderedAt||latestWorkbookStamp(w)};
-    return{text:`${workbookDisplayName(w)} はまだPDFになっていません`,badge:'これから',cls:'attention',time:latestWorkbookStamp(w)};
-  });
-  if(!rows.length)rows.push({text:'資料を取り込むと、ここに最近の作業が並びます',badge:'これから',cls:'neutral',time:''});
-  activity.innerHTML=rows.map(r=>`<div class="activity-row"><span class="activity-text">${escapeHtml(r.text)}</span>${badge(r.badge,r.cls)}<span class="activity-time">${escapeHtml(formatDateTime(r.time))}</span></div>`).join('');
   renderPackProgressDashboard();
 }
 
@@ -1661,11 +1667,18 @@ function renderPackProgressDashboard(){
     return pack;
   };
   const packs=asArray(progress.packs).map(settle),completeCount=packs.filter(pack=>String(pack.state)==='complete').length;
-  if(summary)summary.textContent=packs.length?[`全${packs.length}件`,`完了 ${completeCount}件`,...[['作業が残っている一式',packs.length-completeCount],['未提出の必須原稿',progress.missingRequiredCount],['期限を過ぎた原稿',progress.overdueRequiredCount],['期限が7日以内の原稿',progress.dueSoonRequiredCount]].filter(([,count])=>Number(count||0)>0).map(([label,count])=>`${label} ${Number(count)}件`)].join('・'):'作成中の一式がここに表示されます。';
+  if(summary)summary.textContent=packs.length?[`全${packs.length}件`,...[['作業が残っている一式',packs.length-completeCount],['未提出の必須原稿',progress.missingRequiredCount],['期限を過ぎた原稿',progress.overdueRequiredCount],['期限が7日以内の原稿',progress.dueSoonRequiredCount]].filter(([,count])=>Number(count||0)>0).map(([label,count])=>`${label} ${Number(count)}件`)].join('・'):'';
   const priority={'overdue-source':0,blocked:1,'missing-source':2,'needs-render':3,unassigned:4,'needs-output':5,'review-stale':6,'review-changes':7,'review-draft':8,'in-review':9,'no-pages':10,'not-started':11,complete:12};let rows=packs;if(packProgressAttentionOnly)rows=rows.filter(pack=>String(pack.state)!=='complete');rows=[...rows].sort((a,b)=>(priority[String(a.state)]??13)-(priority[String(b.state)]??13)||String(a.displayName||'').localeCompare(String(b.displayName||''),'ja'));
-  const stateInfo=value=>({complete:['完了','ok'],'not-started':['未着手','neutral'],'overdue-source':['期限超過','danger'],'missing-source':['必須原稿が未提出','danger'],'needs-render':['変換PDFの更新が必要','attention'],unassigned:['ページの振り分けが必要','attention'],blocked:['出力できません','danger'],'no-pages':['ページの並びが必要','attention'],'needs-output':['提出用PDFの出力が必要','attention']}[String(value)]||['対応が必要','attention']);
-  if(!rows.length){box.innerHTML=packProgressAttentionOnly?'<div class="empty-state">作業が残っている一式はありません。</div>':`<div class="pack-progress-empty"><div><strong>まだ作業は始まっていません</strong><span>資料を取り込むと、ここに進み具合が出ます。</span></div></div>`;return;}
-  box.innerHTML=rows.map(pack=>{const [status,cls]=stateInfo(pack.state),required=Number(pack.requiredSourceCount||0),submitted=Number(pack.submittedRequiredSourceCount||0),overdue=Number(pack.overdueRequiredSourceCount||0),dueSoon=Number(pack.dueSoonRequiredSourceCount||0),nearestDue=String(pack.nearestRequiredDueDate||''),targets=asArray(pack.targets),action=String(pack.nextAction||'excel'),actionLabel=action==='pages'?'順番とページへ':action==='final'?'提出用PDFへ':'原稿へ',dueText=overdue?`・期限超過 ${overdue}件`:dueSoon?`・期限7日以内 ${dueSoon}件`:nearestDue?`・次の期限 ${formatDateOnly(nearestDue)}`:'';return `<article class="pack-progress-row ${String(pack.packId||'')===String(activePackId)?'active':''}"><div class="pack-progress-main"><div><strong>${escapeHtml(pack.displayName||pack.packId||'一式')}</strong>${badge(status,cls)}</div><span>原稿 ${Number(pack.sourceCount||0)}件${required?`・必須 ${submitted}/${required}`:''}${dueText}・未振り分け ${Number(pack.unassignedPageCount||0)}ページ</span></div><div class="pack-progress-targets">${targets.map(target=>`<span class="pack-target-chip ${escapeAttr(target.displayState||'not-built')}">${escapeHtml(target.displayName||target.targetId)} ${Number(target.pageCount||0)}ページ${targetStateSuffix(target.displayState)}</span>`).join('')}</div><button class="btn ${String(pack.state)==='complete'?'ghost':'secondary'} compact" type="button" data-pack-progress-open="${escapeAttr(pack.packId||'')}" data-pack-progress-action="${escapeAttr(action)}">${escapeHtml(actionLabel)}</button></article>`;}).join('');
+  // 札は対処が必要なときだけ付ける。完了と未着手は一行の中身で分かる。
+  const stateInfo=value=>({complete:null,'not-started':null,'overdue-source':['期限超過','danger'],'missing-source':['原稿が未提出','danger'],'needs-render':['未変換','attention'],unassigned:['未振り分け','attention'],blocked:['出力できません','danger'],'no-pages':['ページなし','attention'],'needs-output':['出力が必要','attention'],'review-stale':['確認が必要','attention'],'review-changes':['確認が必要','attention'],'review-draft':['確認が必要','attention'],'in-review':['確認が必要','attention']}[String(value)]);
+  if(!rows.length){box.innerHTML=packProgressAttentionOnly?'<div class="empty-state">作業が残っている一式はありません。</div>':'<div class="empty-state">まだ一式がありません。</div>';return;}
+  box.innerHTML=rows.map(pack=>{
+    const exception=stateInfo(pack.state),state=String(pack.state||''),required=Number(pack.requiredSourceCount||0),missing=Math.max(0,required-Number(pack.submittedRequiredSourceCount||0)),overdue=Number(pack.overdueRequiredSourceCount||0),nearestDue=String(pack.nearestRequiredDueDate||''),sources=Number(pack.sourceCount||0),action=String(pack.nextAction||'excel');
+    const composition=asArray(pack.targets).filter(target=>Number(target.pageCount||0)>0).map(target=>`${target.displayName||target.targetId} ${Number(target.pageCount)}ページ`).join('・')||(sources?`原稿 ${sources}件`:'原稿はまだありません');
+    const line=state==='overdue-source'?`必須の原稿 ${overdue}件が期限を過ぎています`:state==='missing-source'?`必須の原稿があと ${missing}件${nearestDue?`（期限 ${formatDateOnly(nearestDue)}）`:''}`:state==='needs-render'?'変換PDFの更新が必要':state==='unassigned'?`${Number(pack.unassignedPageCount||0)}ページの出力先が未定`:composition;
+    const current=String(pack.packId||'')===String(activePackId);
+    return `<button class="pack-progress-row" type="button" data-pack-progress-open="${escapeAttr(pack.packId||'')}" data-pack-progress-action="${escapeAttr(action)}"><span class="pack-progress-main"><strong>${escapeHtml(pack.displayName||pack.packId||'一式')}</strong><span>${escapeHtml(line)}${current?'・現在の一式':''}</span></span>${exception?badge(...exception):''}${iconUse('i-chevron-right')}</button>`;
+  }).join('');
   box.querySelectorAll('[data-pack-progress-open]').forEach(button=>button.addEventListener('click',async()=>{await applyPresetSelection(String(button.dataset.packProgressOpen||''));setActiveView(String(button.dataset.packProgressAction||'excel'));}));
 }
 
@@ -1679,7 +1692,7 @@ function renderFolderOverview() {
 
 function formatCapacity(bytes){const value=Number(bytes);if(bytes===null||bytes===undefined||bytes===''||!Number.isFinite(value)||value<0)return'確認できません';if(value>=1024**3)return`${(value/1024**3).toFixed(value<10*1024**3?1:0)} GB`;return`${Math.round(value/1024**2)} MB`;}
 function renderDiagnosticsResult(){
-  const box=$('diagnostics-result');if(!box)return;if(!diagnosticsResult){box.innerHTML='<div class="empty-state">まだ診断していません。はじめて使うとき、PCの更新後、変換に失敗したときに実行してください。</div>';return;}
+  const box=$('diagnostics-result');if(!box)return;if(!diagnosticsResult){box.innerHTML='';return;}
   const d=diagnosticsResult,office=d.office||{},runtime=d.runtime||{},storage=d.storage||{};
   const statusLabel=value=>({ready:'利用可能',limited:'一部利用可能',blocked:'修復が必要','not-installed':'未導入',unsupported:'非対応版',unavailable:'起動不可'})[String(value||'')]||'判定できません';
   const statusClass=value=>String(value)==='ready'?'neutral':String(value)==='blocked'?'danger':'attention';
@@ -1699,7 +1712,7 @@ function renderDiagnosticsResult(){
 async function runSystemDiagnostics(btn){
   // 結果は「1. 原稿をそろえる」の折りたたみの中に出る。別の画面や閉じたままで押しても読めるようにする。
   if(activeView!=='excel')setActiveView('excel');
-  document.querySelector('.source-folder-options')?.setAttribute('open','');
+  document.querySelector('.source-diagnostics')?.setAttribute('open','');
   $('diagnostics-result')?.scrollIntoView({block:'nearest'});
   await runBusy(btn,async()=>{try{const response=await api('/api/diagnostics/run',{method:'POST',body:{}});diagnosticsResult=response.diagnostics||null;renderDiagnosticsResult();const limited=String(diagnosticsResult?.status||'')!=='ready';showMessage(limited?'warn':'ok',limited?'一部の機能に対応が必要です':'動作環境を確認しました',diagnosticsResult?.summary||'',limited?[diagnosticsResult?.office?.excel?.userAction,diagnosticsResult?.office?.word?.userAction,diagnosticsResult?.office?.powerPoint?.userAction].filter(Boolean):null);}catch(error){showMessage('danger','動作環境を診断できません',userFriendlyError(error.message),error.detail||error.stack||error.message);}});
 }
@@ -1743,7 +1756,7 @@ async function assignUndecidedPages(btn){
   const volume=targetVolume(first.targetId),name=String(first.displayName||first.targetId),beforeVolumes=pageVolumesFromState();
   let unsupported=false;
   await runBusy(btn,async()=>{
-    pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中…');
+    pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中');
     try{
       const response=await api('/api/v2/items/assign-unassigned',{method:'POST',body:pageApiBody({targetId:String(first.targetId),includeExcludedByUser:false})});
       const result=response?.result||response||{},snapshotId=String(result.snapshotId||'');
@@ -1770,7 +1783,7 @@ async function appendPagesToVolume(ids,volume,btn){
     const beforeVolumes=pageVolumesFromState(),moving=new Set(ids),volumes={};
     for(const key of new Set([...activeTargetVolumes(),'none',...Object.keys(beforeVolumes)]))volumes[key]=asArray(beforeVolumes[key]).filter(id=>!moving.has(String(id)));
     volumes[volume]=[...asArray(volumes[volume]),...ids];
-    pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中…');
+    pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中');
     try{
       applyPageMutationResult(await api('/api/v2/items/reorder',{method:'POST',body:pageApiBody({volumes})}));
       setPageSaveStatus('saved','保存済み');rememberPageLayoutUndo(`${ids.length}ページの追加`,beforeVolumes);
@@ -1790,7 +1803,7 @@ function pageSettingsSignature(){
 }
 async function restoreLayoutSnapshot(snapshotId){
   if(!(await waitForQueuedPageLayoutMutation()))return;
-  pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中…');
+  pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中');
   try{
     const response=await layoutSnapshotRestoreRequest(snapshotId);
     clearPageLayoutHistory();applyPageMutationResult(response);await refresh({authoritativeReadiness:true});
@@ -1821,7 +1834,7 @@ function renderFinalOverview() {
   // its fetch, and blowing away innerHTML for an identical result made the cards
   // blink for no reason. Same signature trick renderPages() uses.
   const emptyEntries=entries.filter(entry=>!visibleEntries.includes(entry)&&!targetReadinessPending(entry.ready));
-  const gridHtml=visibleEntries.map(({target,volume})=>`<section class="card final-card" data-final-volume="${escapeAttr(volume)}" aria-label="${escapeAttr(target.displayName||target.targetId)}の提出用PDF"><span class="bind-holes" aria-hidden="true"><i></i><i></i></span><div class="final-card-body"><div class="final-verdict" data-final-state></div><div class="final-fix hidden" data-final-fix></div><div class="card-actions"><a class="btn ghost hidden" href="#" data-final-open>完成したPDFを開く</a><button class="btn secondary hidden" type="button" data-final-reveal>保存フォルダーを開く</button><button class="btn primary hero" type="button" data-final-build>提出用PDFを作成する</button><button class="btn secondary hidden" type="button" data-final-recheck>閉じたので、もう一度確かめる</button></div><div class="final-about hidden" data-final-about></div><div class="final-path hidden" data-final-path></div><details class="final-more hidden" data-final-more><summary>共有・変更点</summary><div class="final-more-actions"><button class="btn secondary hidden" type="button" data-final-publish>共有用フォルダーにコピー</button><button class="btn secondary hidden" type="button" data-final-changes>前回コピーしたときからの変更点を見る</button><p class="caption final-changes-note hidden" data-final-changes-note>はじめての出力なので、比べるものがありません。</p></div></details></div></section>`).join('')
+  const gridHtml=visibleEntries.map(({target,volume})=>`<section class="card final-card" data-final-volume="${escapeAttr(volume)}" aria-label="${escapeAttr(target.displayName||target.targetId)}の提出用PDF"><div class="final-card-body"><div class="final-verdict" data-final-state></div><div class="final-fix hidden" data-final-fix></div><p class="final-output-name hidden" data-final-name></p><div class="card-actions"><a class="btn ghost hidden" href="#" data-final-open>完成したPDFを開く</a><button class="btn secondary hidden" type="button" data-final-reveal>保存フォルダーを開く</button><button class="btn primary hero" type="button" data-final-build>提出用PDFを作成する</button><button class="btn secondary hidden" type="button" data-final-recheck>閉じたので、もう一度確かめる</button></div><div class="final-about hidden" data-final-about></div><div class="final-path hidden" data-final-path></div><details class="final-more hidden" data-final-more><summary>共有・変更点</summary><div class="final-more-actions"><button class="btn secondary hidden" type="button" data-final-publish>共有用フォルダーにコピー</button><button class="btn secondary hidden" type="button" data-final-changes>前回コピーしたときからの変更点を見る</button><p class="caption final-changes-note hidden" data-final-changes-note>はじめての出力なので、比べるものがありません。</p></div></details></div></section>`).join('')
     // 0ページの任意の出力先はカードにしない。使いみちと「何も出力しない」ことだけを畳んで残す。
     +(emptyEntries.length?`<details class="final-empty-targets"><summary>使っていない出力先：${escapeHtml(emptyEntries.map(({target})=>targetTitleText(target)).join('・'))}</summary>${emptyEntries.map(({target})=>`<p>${escapeHtml(target.displayName||target.targetId)}は別冊のPDFとして出力したい資料があるときだけ使います（現在 0 ページ・出力なし）</p>`).join('')}</details>`:'');
   const gridChanged=setHtmlIfChanged(grid,gridHtml);
@@ -1839,15 +1852,13 @@ function renderFinalOverview() {
     else if(display==='needs-rebuild'){verdict='作り直しが必要です';cls='attention';body=reasons.length?`<ul class="reason-list">${reasons.map(r=>`<li><span>${escapeHtml(r.detail||'原稿かページの順番が変わりました')}</span><time>${escapeHtml(formatDateTime(r.at))}</time></li>`).join('')}</ul>`:'<p>作成したあとに、原稿かページの順番が変わっています。</p>';}
     else if(display==='output-missing'){verdict='前に作ったPDFが見つかりません';cls='attention';body='<p>移動または削除されています。もう一度作成してください。</p>';}
     else if(display==='built'){verdict='完成しています';cls='done';body=`<p>${escapeHtml(formatDateTime(ready.lastBuiltAt))} に作成しました。</p>`;}
-    const count=pending||empty||(blockers.length>0&&!pageTotal)?'':`全 <b class="large-number">${pageTotal}</b> ページ`;
-    const mark=cls==='ready'||cls==='done'?iconUse('i-check'):cls==='pending'?'':iconUse('i-alert');
+    const mark=['ready','done','pending'].includes(cls)?'':iconUse('i-alert');
     const facts=!pending&&!empty&&!blockers.length?finalFactsHtml(volume,ready):'';
-    // 作る前に、仕上げと「作ったあとどこで開くか」を先に答える。設定や保存先を探させない。
-    const notes=facts&&display!=='built'?'<ul class="final-notes"><li>とじ穴余白（奇数ページ左・偶数ページ右 +0.2cm）・通し番号（- 2 -）・しおりは自動で整います</li><li>作成後はこの画面からすぐ「完成したPDFを開く」「保存フォルダーを開く」「共有フォルダーへコピー」ができます</li></ul>':'';
     const lockNote=locked&&!pending&&!empty&&!blockers.length?`<p class="final-lock-note">${iconUse('i-alert')}<span>${display==='built'?'このPDFがほかのアプリ（EdgeやAcrobatなど）で開かれている間は、作り直せません。':'前に作った提出用PDFが、ほかのアプリ（EdgeやAcrobatなど）で開かれています。閉じてから、下のボタンで確かめてください。'}</span></p>`:'';
-    setHtmlIfChanged(box,`<h3 class="final-headline ${cls}"><span class="final-headline-count">${escapeHtml(name)}${count?`：${count}`:''}</span><span class="final-headline-verdict"><span class="sr-only"> — </span>${mark}${escapeHtml(verdict)}</span></h3>${body}${lockNote}`);
-    // 主ボタンが画面の下へ隠れないよう、内訳と仕上げの説明はボタンの下に置く。
-    const about=card.querySelector('[data-final-about]');if(about){setHtmlIfChanged(about,`${notes}${facts}`);about.classList.toggle('hidden',!facts);}
+    setHtmlIfChanged(box,`<h3 class="final-headline ${cls}"><span class="final-headline-count">${escapeHtml(name)}</span><span class="final-headline-verdict"><span class="sr-only"> — </span>${mark}${escapeHtml(verdict)}</span></h3>${body}${lockNote}`);
+    // 押す前に、実際に保存される名前をボタンのすぐ上で見せる。ページ数は作成ボタンが示すので、作成済みのときだけ添える。
+    const nameBox=card.querySelector('[data-final-name]');if(nameBox){const fileName=facts?finalFileName(ready):'';setHtmlIfChanged(nameBox,fileName?`<strong>${escapeHtml(fileName)}</strong>${display==='built'?`<span>${pageTotal}ページ</span>`:''}`:'');nameBox.classList.toggle('hidden',!fileName);}
+    const about=card.querySelector('[data-final-about]');if(about){setHtmlIfChanged(about,facts);about.classList.toggle('hidden',!facts);}
     if(btn)btn.disabled=pending||empty||blockers.length>0||locked;
     if(fix)fix.classList.toggle('hidden',pending||empty||blockers.length===0);
     if(fix)setHtmlIfChanged(fix,!empty&&blockers.length?finalBlockerHtml(blockers):'');
@@ -1917,9 +1928,15 @@ function renderFinalPreflight(entries=[]) {
   summary.className=`final-preflight-summary ${outcome}`;
   const headline={ready:'出力準備が整っています',checking:'出力前チェックを確認中',attention:'出力前に確認が必要です'}[outcome];
   const caption={ready:'すべての確認項目を満たしています。',checking:'出力先の状態を読み込んでいます。',attention:`${problemCount}項目を確認してください。`}[outcome];
-  const badgeHtml=outcome==='ready'?badge('準備完了','ok'):outcome==='checking'?badge('確認中','neutral'):badge(`${problemCount}項目`,'attention');
-  // 確認中は前回の確認時刻を出さない（確認中なのに「確認 hh:mm」と見えていた）。
-  setHtmlIfChanged(summary,`<div><strong>${headline}</strong><span>${caption}</span></div>${badgeHtml}<time>確認 ${escapeHtml(finalPreflightCheckedAt&&!checking.length?formatDateTime(finalPreflightCheckedAt):'状態取得中')}</time>`);
+  setHtmlIfChanged(summary,`<strong>${headline}</strong><span>${caption}</span>`);
+  // 問題が無いとき・出力先のカードが同じ理由と直し方をもう出しているときは、この枠を出さない。
+  const blockedSources=new Set(loadedTargets.flatMap(entry=>asArray(entry.ready?.blockers)).flatMap(blocker=>[String(blocker?.sourceId||''),String(blocker?.workbookName||'')]).filter(Boolean));
+  const explained=check=>check.label==='出力先'?[...emptyRequiredTargets,...blockedTargets].every(entry=>entry.target?.required!==false||targetItemCount(entry.ready)>0)
+    :check.label==='原稿のPDF'?conversionPending.length>0&&conversionPending.every(workbook=>blockedSources.has(String(workbook?.workbookId||''))||blockedSources.has(String(workbook?.fileName||'')))
+    :check.label==='必須原稿'?missingRequired.every(requirement=>blockedSources.has(String(requirement?.displayName||'')))
+    :check.label==='前に作ったPDF'&&check.state==='danger';
+  $('final-preflight-card')?.classList.toggle('hidden',problemCount===0||problems.every(check=>check.pending||explained(check)));
+  const refreshButton=$('final-preflight-refresh');if(refreshButton)refreshButton.title=finalPreflightCheckedAt&&!checking.length?`最終確認 ${formatDateTime(finalPreflightCheckedAt)}`:'';
   const row=check=>`<div class="final-preflight-row ${escapeAttr(check.state)}"><span class="final-preflight-mark" aria-hidden="true">${check.state==='ok'?'<svg class="icon"><use href="#i-check"/></svg>':'<svg class="icon"><use href="#i-alert"/></svg>'}</span><div><strong>${escapeHtml(check.label)}</strong><span>${escapeHtml(check.detail)}</span></div>${check.state==='ok'?'':check.recheck?'<button class="btn secondary compact" type="button" data-preflight-recheck>閉じたので、もう一度確かめる</button>':`<button class="btn secondary compact" type="button" data-preflight-view="${escapeAttr(check.view)}"${check.focus?` data-preflight-focus="${escapeAttr(check.focus)}"`:''} >${check.view==='pages'?'2. 順番とページを整える へ':check.view==='excel'?'1. 原稿をそろえる へ':`${check.label}を確かめる`}</button>`}</div>`;
   const listChanged=setHtmlIfChanged(list,problems.map(row).join('')+(completed.length?`<details class="preflight-complete"><summary>確認できた項目 ${completed.length}件</summary><div>${completed.map(row).join('')}</div></details>`:''));
   if(listChanged)list.querySelectorAll('[data-preflight-recheck]').forEach(button=>button.addEventListener('click',()=>refreshFinalPreflight(button)));
@@ -1946,10 +1963,14 @@ function printedNumbersText(ready){
   const range=printed.length===1?`- ${printed[0]} -`:`- ${printed[0]} - 〜 - ${printed[printed.length-1]} -`;
   return blank?`${range}（番号なし ${blank}ページ）`:range;
 }
+// 保存される（保存された）PDFの実際の名前。
+function finalFileName(ready){
+  const built=String(ready?.displayState||'')==='built'&&ready?.outputPdf;
+  return built?outputFileName(ready.outputPdf):String(ready?.snapshot?.outputFileName||'');
+}
 function finalFactsHtml(volume,ready){
   const sources=new Set(pagesForActivePreset().filter(page=>!isUnassignedPage(page)&&assignedPageVolume(page)===volume).map(page=>String(page.workbookId||''))).size;
-  const built=String(ready?.displayState||'')==='built'&&ready?.outputPdf,fileName=built?outputFileName(ready.outputPdf):String(ready?.snapshot?.outputFileName||'');
-  const rows=[['原稿',`${sources}件`],['ページ番号',printedNumbersText(ready)],...(String(ready?.displayState||'')==='built'?[['仕上げ','とじ穴余白 +0.2cm（奇数ページ左・偶数ページ右）・しおり付き']]:[]),['ファイル名',fileName||'作成するときに決まります']];
+  const rows=[['原稿',`${sources}件`],['ページ番号',printedNumbersText(ready)],['仕上げ','とじ穴余白（奇数ページ左・偶数ページ右 +0.2cm）・通し番号・しおり']];
   if(!(ready?.outputPdf&&ready?.outputPdfExists))rows.push(['保存先',String(state?.paths?.outputDir||'')]);
   return `<dl class="final-facts">${rows.filter(([,value])=>value).map(([label,value])=>`<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl>`;
 }
@@ -1958,7 +1979,9 @@ function finalBlockerGuide(blocker){
   const code=String(blocker?.code||''),name=String(blocker?.workbookName||''),page=String(blocker?.pageTitle||'');
   const source=blocker?.sourceId?getWorkbook(blocker.sourceId):workbooksForActivePreset().find(w=>name&&(String(w.fileName||'')===name||String(w.displayName||'')===name||workbookDisplayName(w)===name));
   const id=String(source?.workbookId||''),label=name?`「${name}」`:'原稿';
-  const render=(cause,fix)=>({key:`render:${id||name}`,cause,fix,action:id?'render':'excel',button:id?'この原稿をPDFにする':'1. 原稿をそろえる へ',id});
+  // 数字シートが無い原稿は、同じ条件で変換し直しても同じところで止まる。再変換ではなく、取り込むシートを変える。
+  const noNumeric=isNoNumericSheetsSource(source),sheets=noNumeric?(sheetNameList(source.excludedVisibleSheets).length?sheetNameList(source.excludedVisibleSheets):sheetNameList(source.availableVisibleSheets)):[];
+  const render=(cause,fix)=>noNumeric?{key:`all-visible:${id||name}`,cause:`${label}に半角数字名のシート（1, 2 など）がありません`,fix:`表示中の全シートなら取り込めます${sheets.length?`（シート：${sheets.slice(0,4).join('、')}${sheets.length>4?' ほか':''}）`:''}。一部だけ使うときは、Excelで使うシートの名前を半角数字に変えてください。`,action:id?'all-visible':'excel',button:id?'表示中の全シートで取り込む':'1. 原稿をそろえる へ',id}:({key:`render:${id||name}`,cause,fix,action:id?'render':'excel',button:id?'この原稿をPDFにする':'1. 原稿をそろえる へ',id});
   if(code==='output-locked')return {key:code,cause:'前に作った提出用PDFが、ほかのアプリで開かれています',fix:'開いているPDFを閉じてから、下のボタンを押してください。',action:'recheck',button:'閉じたので、もう一度確かめる',id:''};
   if(code==='required-source-unregistered')return {key:`${code}:${name}`,cause:`必須の原稿${label}がまだ取り込まれていません`,fix:'資料フォルダーに入れて、取り込んでください。',action:'excel',button:'1. 原稿をそろえる へ',id:''};
   if(code==='required-source-missing')return {key:`relink:${id||name}`,cause:`${label}のファイルが見つかりません`,fix:'名前を変えた・移したときは、いまのファイルに付け替えてください。',action:id?'relink':'excel',button:id?'ファイルを付け替える':'1. 原稿をそろえる へ',id};
@@ -1976,11 +1999,12 @@ function finalBlockerHtml(blockers){
   const lost=new Set(all.filter(guide=>guide.action==='relink').map(guide=>guide.id)),guides=all.filter(guide=>guide.action!=='render'||!lost.has(guide.id));
   const shown=guides.slice(0,4),renderIds=[...new Set(guides.filter(guide=>guide.action==='render').map(guide=>guide.id))],bulk=renderIds.length>1;
   const button=(guide,primary)=>`<button class="btn ${primary?'primary':'secondary'}" type="button" data-blocker-action="${escapeAttr(guide.action)}" data-blocker-source="${escapeAttr(guide.id)}">${escapeHtml(guide.button)}</button>`;
-  return `<ul class="blocker-list">${shown.map((guide,index)=>`<li><div><strong>${escapeHtml(guide.cause)}</strong><span>${escapeHtml(guide.fix)}</span></div>${bulk&&guide.action==='render'?'':button(guide,index===0)}</li>`).join('')}</ul>${guides.length>shown.length?`<p class="caption">ほかに ${guides.length-shown.length}件あります。上から直すと順に出ます。</p>`:''}${bulk?`<button class="btn primary large" type="button" data-blocker-action="render" data-blocker-source="${escapeAttr(renderIds.join(' '))}">${renderIds.length}件の原稿をまとめてPDFにする</button>`:''}`;
+  return `<ul class="blocker-list">${shown.map((guide,index)=>`<li><div><strong>${escapeHtml(guide.cause)}</strong><span>${escapeHtml(guide.fix)}</span></div>${bulk&&guide.action==='render'?'':button(guide,index===0&&!bulk)}</li>`).join('')}</ul>${guides.length>shown.length?`<p class="caption">ほかに ${guides.length-shown.length}件あります。上から直すと順に出ます。</p>`:''}${bulk?`<button class="btn primary large" type="button" data-blocker-action="render" data-blocker-source="${escapeAttr(renderIds.join(' '))}">${renderIds.length}件の原稿をまとめてPDFにする</button>`:''}`;
 }
 async function runFinalBlockerAction(button){
   const action=String(button.dataset.blockerAction||''),ids=String(button.dataset.blockerSource||'').split(' ').filter(Boolean);
   if(action==='render'){await renderWorkbookIds(ids,button);return;}
+  if(action==='all-visible'){await switchSourceSheetMode(ids,'all-visible',button);return;}
   if(action==='relink'){await openRelinkDialog(ids[0]||'',button);return;}
   if(action==='page-range'){openPageRangeSettings(String(button.dataset.blockerSource||''));return;}
   if(action==='pages'){setActiveView('pages');return;}
@@ -1993,8 +2017,14 @@ function renderPackReview(){
   const buttons={approve:$('pack-review-approve'),reopen:$('pack-review-reopen')};
   if(!summary||!eventsBox||!statusBadge)return;
   if(!review||String(review.packId||'')!==String(activePackRecord()?.packId||'')){
-    if(summaryLabel)summaryLabel.textContent='状態を確認中';
-    statusBadge.className='badge neutral';statusBadge.textContent='状態取得中';summary.innerHTML='<p class="caption">確認の記録を読み込んでいます。</p>';eventsBox.innerHTML='<div class="empty-state">読み込んでいます。</div>';
+    if(summaryLabel)summaryLabel.textContent=activePackRecord()?.packId?'状態を確認中':'';
+    statusBadge.className='badge neutral';statusBadge.textContent='状態取得中';summary.innerHTML='';eventsBox.innerHTML=skeletonHtml('確認の記録を読み込んでいます。');
+    Object.values(buttons).forEach(button=>{if(button)button.disabled=true;});return;
+  }
+  if(review.loadFailed){
+    if(summaryLabel)setTextIfChanged(summaryLabel,'状態を取得できませんでした');
+    setClassIfChanged(statusBadge,'badge attention');setTextIfChanged(statusBadge,'取得できません');summary.innerHTML='';
+    setHtmlIfChanged(eventsBox,'<div class="empty-state">確認の記録を読み込めませんでした。「最新状態を再確認」を押してください。</div>');
     Object.values(buttons).forEach(button=>{if(button)button.disabled=true;});return;
   }
   // This record lives only in the current user's local workspace and the actor is
@@ -2089,6 +2119,8 @@ function updateBulkSelectionLabel() {
     // letting a second destination be pressed with the same page ids in flight.
     const alreadyThere=destination&&[...selectedPages].every(id=>assignedPageVolume(getPage(id))===destination);
     button.disabled=pageMutationBusy||count===0||alreadyThere;
+    // いま居る出力先への移動は選べない。先頭に残すと移動先と見間違えるので出さない。
+    if(button.dataset.bulkTarget)button.classList.toggle('hidden',count>0&&alreadyThere);
   });
   const numbering=$('bulk-numbering-btn');
   if(numbering){numbering.disabled=pageMutationBusy||count===0;setTextIfChanged(numbering,selectedPagesNumberingTarget()==='none'?'ページ番号を付けない':'ページ番号を付ける');}
@@ -2103,7 +2135,7 @@ function selectedPagesNumberingTarget(){
 }
 async function applyPagesNumbering(changes){
   if(!(await waitForQueuedPageLayoutMutation()))return false;
-  pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中…');
+  pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中');
   try{
     for(const change of changes){
       const page=getPage(change.pageId);if(!page)continue;
@@ -2222,26 +2254,25 @@ async function openRelinkDialog(sourceId, trigger=null) {
     const res=await api(`/api/v2/sources/relink-candidates?sourceId=${encodeURIComponent(sourceId)}`);
     const info=res?.result||{};
     const candidates=asArray(info.candidates);
-    const select=$('relink-candidate');
+    const list=$('relink-candidate');
     if(!candidates.length){
       showMessage('warn','付け替えられるファイルがありません',`資料フォルダーの直下に、まだ取り込んでいない同じ種類のファイルが見つかりません。ファイルを別の場所へ移した場合は、元のフォルダーに戻してからもう一度お試しください。`);
       return;
     }
     relinkSourceId=sourceId;
     setTextIfChanged($('relink-message'),`「${info.fileName||sourceId}」が見つかりません。どのファイルに付け替えますか。`);
-    select.innerHTML=candidates.map(c=>`<option value="${escapeAttr(c.relativePath)}">${escapeHtml(c.fileName||c.relativePath)}${c.sameContent?'（中身が同じ）':''}</option>`).join('');
-    const same=candidates.find(c=>c.sameContent);
-    if(same)select.value=String(same.relativePath);
+    const chosen=candidates.find(c=>c.sameContent)||candidates[0];
+    list.innerHTML=candidates.map(c=>`<label class="relink-candidate-row"><input type="radio" name="relink-candidate" value="${escapeAttr(c.relativePath)}"${c===chosen?' checked':''}><span>${escapeHtml(c.fileName||c.relativePath)}</span>${c.sameContent?'<small>中身が同じ</small>':''}</label>`).join('');
     updateRelinkNote(candidates);
-    select.onchange=()=>updateRelinkNote(candidates);
+    list.onchange=()=>updateRelinkNote(candidates);
     hideMessage();
     relinkReturnFocus=trigger;$('relink-modal').classList.remove('hidden');
-    select.focus();
+    list.querySelector('input:checked')?.focus();
   });
 }
+function chosenRelinkPath(){return String($('relink-candidate')?.querySelector('input:checked')?.value||'');}
 function updateRelinkNote(candidates) {
-  const select=$('relink-candidate');
-  const chosen=asArray(candidates).find(c=>String(c.relativePath)===String(select?.value||''));
+  const chosen=asArray(candidates).find(c=>String(c.relativePath)===chosenRelinkPath());
   setTextIfChanged($('relink-note'),chosen?.sameContent
     ? '中身が同じファイルです。名前が変わっただけなので、変換PDFを作り直す必要はありません。'
     : '中身が異なるファイルです。付け替えたあと、変換PDFの作成と提出用PDFの再出力が必要になります。ページの並び順と出力先はそのまま残ります。');
@@ -2281,7 +2312,7 @@ async function openRelinkBulkDialog(trigger=null){
       }
       const same=row.candidates.find(c=>c.sameContent);
       const options=row.candidates.map(c=>`<option value="${escapeAttr(c.relativePath)}"${same&&c.relativePath===same.relativePath?' selected':''}>${escapeHtml(c.fileName||c.relativePath)}${c.sameContent?'（中身が同じ）':''}</option>`).join('');
-      return `<div class="relink-bulk-row"><span class="relink-from">${escapeHtml(row.fileName)}</span><select data-relink-bulk="${index}">${options}</select>${same?'<span class="relink-same">中身が同じ</span>':'<span class="caption">中身が異なります</span>'}</div>`;
+      return `<label class="relink-bulk-row"><span class="relink-from">${escapeHtml(row.fileName)}</span><select data-relink-bulk="${index}">${options}</select>${same?'<span class="relink-same">中身が同じ</span>':'<span class="caption">中身が異なります</span>'}</label>`;
     }).join('');
     hideMessage();
     relinkReturnFocus=trigger;$('relink-bulk-modal').classList.remove('hidden');
@@ -2310,7 +2341,7 @@ async function submitRelinkBulk(btn){
 }
 function closeRelinkDialog() { if($('relink-modal')?.classList.contains('hidden'))return;queueMicrotask(returnRelinkFocus);$('relink-modal')?.classList.add('hidden'); relinkSourceId=''; }
 async function submitRelink(btn) {
-  const relativePath=String($('relink-candidate')?.value||'');
+  const relativePath=chosenRelinkPath();
   if(!relinkSourceId||!relativePath)return;
   const sourceId=relinkSourceId;
   await runBusy(btn,async()=>{
@@ -2594,7 +2625,7 @@ async function applyPageLayoutHistory(direction,btn=null){
     const savedBeforeHistory=await awaitBoardSave();if(!savedBeforeHistory)return;
     const redo=direction==='redo',source=redo?pageLayoutRedoStack:pageLayoutUndoStack,target=redo?pageLayoutUndoStack:pageLayoutRedoStack,entry=source[source.length-1];if(!entry)return;
     button=btn||$(redo?'page-layout-redo-btn':'page-layout-undo-btn');if(button){button.disabled=true;button.classList.add('busy');}
-    setPageSaveStatus('saving','保存中…');
+    setPageSaveStatus('saving','保存中');
     // まとめて追加した分は、直前のスナップショットへ戻す。そのあとページ名などを直していたら、それを消さないよう並びだけを戻す。
     const snapshotId=!redo&&entry.snapshotId&&entry.settings===pageSettingsSignature()?entry.snapshotId:'';
     try{const response=snapshotId?await layoutSnapshotRestoreRequest(snapshotId):await api('/api/v2/items/reorder',{method:'POST',body:pageApiBody({volumes:redo?entry.after:entry.before})});source.pop();target.push(entry);trimPageLayoutHistory(target);applyPageMutationResult(response);if(snapshotId)await refresh({authoritativeReadiness:true});setPageSaveStatus('saved','保存済み');selectedPages.clear();lastPageRangeAnchor='';syncPageSelectionUi();showMessage('ok',redo?'ページの並びをやり直しました':'ページの並びを元に戻しました',entry.label,null,[{label:redo?'元に戻す':'やり直す',handler:()=>redo?undoLastPageLayout():redoLastPageLayout()}],8000);}
@@ -2626,7 +2657,7 @@ function renderVolumeLinks() {
     const several=plan.filter(entry=>targetItemCount(entry.ready)>0).length>1,pageTotal=Number(r.pageCount||0),pagesText=pageTotal?`（全 ${pageTotal} ページ）`:'';
     const building=!!buildBtn?.classList.contains('busy');
     if(buildBtn)setClassIfChanged(buildBtn,`${fresh?'btn ghost':together||locked?'btn secondary':'btn primary hero'}${blocked&&!building?' hidden':''}${building?' busy':''}`);
-    setTextIfChanged(buildBtn,building&&activeFinalJobId?'作成しています…':fresh?'作り直す':`${several?volumeLabel(volume):'提出用PDF'}を作成する${pagesText}`);
+    setTextIfChanged(buildBtn,building&&activeFinalJobId?'作成しています':fresh?'作り直す':`${several?volumeLabel(volume):'提出用PDF'}を作成する${pagesText}`);
     if(buildBtn&&locked&&!building)buildBtn.disabled=true;
     const recheck=card.querySelector('[data-final-recheck]');if(recheck)setClassIfChanged(recheck,`btn ${fresh?'secondary':'primary'}${locked?'':' hidden'}${recheck.classList.contains('busy')?' busy':''}`);
     if(publish){publish.disabled=!publishable||!!activeFinalJobId;setClassIfChanged(publish,`btn secondary${publishable?'':' hidden'}`);}
@@ -3011,8 +3042,9 @@ function syncFileSelectionUi(files=availableFiles) {
   if(bar)bar.classList.toggle('has-selection',count>0);
   if(label)label.textContent=`${count}件を選択中`;
   if(register){
-    register.disabled=count===0||renderJobActive;
-    setTextIfChanged(register,count?`選んだ資料を取り込んでPDF化する（${count}件）`:'取り込む資料を選んでください');
+    const busy=register.classList.contains('busy');
+    register.disabled=count===0||renderJobActive||busy;
+    setTextIfChanged(register,busy?(renderJobActive?renderJobProgressText():`資料を取り込み中（${registeringFileCount}件）`):count?`選んだ資料を取り込んでPDF化する（${count}件）`:'取り込む資料を選んでください');
   }
   if(clear)clear.disabled=count===0;
   // Excelが混じっているときだけ、どのシートを取り込むかを主ボタンの上で先に選べるようにする。
@@ -3023,11 +3055,13 @@ function syncFileSelectionUi(files=availableFiles) {
 // 1画面に青い主ボタンは1つ。取り込む資料を選んでいる間は「取り込む」、無ければ
 // PDFにしていない原稿の変換、それも済んでいれば「次へ」を主役にする。
 function syncIntakePrimaryButtons(){
+  // 主ボタンは1つだけ。直さないと進めない原稿があれば、その行のボタンが主役になる。
+  const sources=workbooksForActivePreset(),recovering=sources.some(w=>String(w?.status||'')==='missing'||isNoNumericSheetsSource(w));
   const importing=configured()&&selectedFiles.size>0&&visibleUnregisteredFiles(availableFiles).length>0;
   const needsPdf=getWorkbookRenderTargetInfo().mode!=='none';
-  setIntakeButtonRank($('register-selected-btn'),'large',true);
-  setIntakeButtonRank($('render-selected-btn'),'',!importing&&needsPdf);
-  setIntakeButtonRank($('source-next-pages'),'large',!importing);
+  setIntakeButtonRank($('register-selected-btn'),'large',!recovering&&(importing||!sources.length));
+  setIntakeButtonRank($('render-selected-btn'),'',!recovering&&!importing&&needsPdf);
+  setIntakeButtonRank($('source-next-pages'),'large',!recovering&&!importing&&!needsPdf);
 }
 function setIntakeButtonRank(button,size,primary){
   if(!button)return;
@@ -3223,7 +3257,7 @@ async function movePageIdsToVolume(pageIds, volume, btn, position=null) {
     const plan=planPageMove(volumes,ids,target,position);
     if(!plan.ok){showMessage('warn','移動先の位置を指定し直してください',plan.maxPosition?`${assignmentVolumeLabel(target)}の1〜${plan.maxPosition}番目を指定してください。`:'移動先がありません。');return;}
     volumes=plan.volumes;ids.splice(0,ids.length,...plan.movedIds);
-    setPageSaveStatus('saving','保存中…');
+    setPageSaveStatus('saving','保存中');
     try{
       const response=await api('/api/v2/items/reorder',{method:'POST',body:pageApiBody({volumes})});
       applyPageMutationResult(response);setPageSaveStatus('saved','保存済み');rememberPageLayoutUndo(`${ids.length}ページの移動`,beforeVolumes);
@@ -3271,35 +3305,43 @@ function syncSourcePanelDensity() {
   // 読める資料が1件も無いときは、押せない主ボタンや空の絞り込み欄を出さない。
   unregisteredCard.classList.toggle('nothing-to-import',unregisteredCount===0);
   updateRelinkAllButton();
-  const missing=missingWorkbooks().length,needsPdf=workbooksForActivePreset().filter(workbook=>!isLatestPdfWorkbook(workbook)).length;
-  $('source-next-action')?.classList.toggle('hidden',registeredCount===0||needsPdf>0);
-  setTextIfChanged($('source-head-status'),registeredCount===0?'まとめる資料を選んで、PDFにします。元の資料は書き換えません。'
-    :missing?`原稿 ${missing}件のファイルが見つかりません。名前を変えたときは「ファイルを付け替える」を押してください。`
-    :needsPdf?`${registeredCount}件のうち ${needsPdf}件が、まだPDFになっていません。`
-    :unregisteredCount?`取り込んだ ${registeredCount}件はPDFになっています。ほかに ${unregisteredCount}件の資料があります。`
-    :`${registeredCount}件すべてPDFになっています。`);
+  const needsPdf=workbooksForActivePreset().some(workbook=>!isLatestPdfWorkbook(workbook));
+  $('source-next-action')?.classList.toggle('hidden',registeredCount===0||needsPdf);
   syncIntakePrimaryButtons();
 }
 // 初めて見えた資料は、すべて選んだ状態で出す。利用者が外したチェックは、同じ一式・同じ
 // フォルダーを見ている間は戻さない。
 let seenFileScope='';
 let seenFileChoices=new Set();
+let autoSelectedFiles=new Set();
 function selectNewlySeenFiles(selectable){
   const scope=`${activePackId}|${state?.paths?.submissionDir||''}`;
-  if(scope!==seenFileScope){seenFileScope=scope;seenFileChoices=new Set();}
+  if(scope!==seenFileScope){seenFileScope=scope;seenFileChoices=new Set();autoSelectedFiles=new Set();}
   // 見つからない原稿があるときは、名前を変えただけのファイルを別の原稿として取り込みやすい。自動では選ばない。
   if(missingWorkbooks().length)return;
   for(const f of selectable){
-    const rel=String(f.relativePath||'');if(!rel||seenFileChoices.has(rel))continue;
-    seenFileChoices.add(rel);selectedFiles.add(rel);
+    const rel=String(f.relativePath||'');if(!rel)continue;
+    // 読み取れないファイルは自動で選ばない。見たことにもせず、使用中でなくなったら選ぶ。
+    // 本人が付けたチェックは外さない。
+    if(String(f.lockStatus||'')==='locked'){
+      if(autoSelectedFiles.delete(rel)&&selectedFiles.delete(rel))seenFileChoices.delete(rel);
+      continue;
+    }
+    if(seenFileChoices.has(rel))continue;
+    seenFileChoices.add(rel);autoSelectedFiles.add(rel);selectedFiles.add(rel);
   }
 }
 let registerSheetMode='numeric-only';
+let registeringFileCount=0;
+function formatFileSize(bytes){
+  const size=Number(bytes);if(!Number.isFinite(size)||size<=0)return '';
+  return size>=1024*1024?`${(size/1024/1024).toFixed(1)} MB`:`${Math.max(1,Math.round(size/1024))} KB`;
+}
 function lockHintHtml(entry){
   const lock=String(entry?.lockStatus||'');
   if(!['open-in-app','locked'].includes(lock))return '';
   const hint=String(entry?.humanHint||'')||(lock==='locked'?'ほかの人が使用中のため、いまは読み取れません。閉じてもらってから取り込んでください。':'アプリで開かれています。保存して閉じると、最新の内容で取り込めます。');
-  return `<div class="lock-hint">${iconUse('i-alert')}<span>${escapeHtml(hint)}</span></div>`;
+  return `<div class="lock-hint">${badge(lock==='locked'?'ロック中':'使用中','attention')}<span>${escapeHtml(hint)}</span></div>`;
 }
 function renderFileList(files) {
   queueMicrotask(syncSourcePanelDensity);
@@ -3351,7 +3393,7 @@ function renderFileList(files) {
       const modified = formatSubmissionFileModifiedAt(f);
       return `<tr data-file-row class="${checked ? 'selected-row' : ''}">
         <td class="check-col"><input type="checkbox" data-file-check value="${escapeAttr(rel)}" ${checked ? 'checked' : ''} aria-label="${escapeAttr(displayName)}を選択"></td>
-        <td><div class="file-name-cell"><span class="file-icon ${escapeAttr(sourceTypeValue(f))}">${iconUse(sourceIconId(f))}</span><div><div class="source-name-line"><strong title="${escapeAttr(displayName)}">${escapeHtml(displayName)}</strong>${sourceTypeBadge(f)}</div>${detail}<div class="file-meta" title="原稿ファイルの最終保存日時">更新日時：${escapeHtml(modified)}</div>${lockHintHtml(f)}</div></div></td>
+        <td><div class="source-name-line"><strong title="${escapeAttr(displayName)}">${escapeHtml(displayName)}</strong></div>${detail}<div class="file-meta" title="原稿ファイルの最終保存日時：${escapeAttr(modified)}">${sourceTypeBadge(f)}${formatFileSize(f.size)?` · ${escapeHtml(formatFileSize(f.size))}`:''}</div>${lockHintHtml(f)}</td>
       </tr>`;
     }).join('')}</tbody>
   </table>`;
@@ -3419,6 +3461,8 @@ async function registerSelected(btn) {
   const sheetMode=registerSheetMode;
   let startedJob=null,registeredIds=[],reasons='',errors=[],deferred='';
   await runBusy(btn,async()=>{
+    registeringFileCount=rels.length;syncFileSelectionUi();
+    showMessage('working','資料を取り込んでいます',`${rels.length}件を取り込み、続けてPDFに変換します。`,null,[],0);
     // 一式がまだ無いときは、名前を聞いて足止めせず、フォルダー名で用意してから取り込む。
     if(!activePackRecord())await ensurePackForCurrentFolder();
     const data=await api('/api/v2/sources/register-batch',{method:'POST',body:{packId:activePackId,relativePaths:rels,autoFallbackToFirstTarget:true,autoStartRender:true,excelSheetSelectionMode:sheetMode}});const result=data.result||{},registered=asArray(result.registered);errors=asArray(result.errors);
@@ -3440,7 +3484,7 @@ async function registerSelected(btn) {
     if(failedRels.size){selectedFiles=new Set([...failedRels].filter(r=>visibleFileSelectionValues().includes(r)));syncFileSelectionUi();}
     reasons=registerErrorSummary(errors);
     if(!registered.length)showMessage('warn','取り込めませんでした',reasons||'資料フォルダーの中にファイルが残っているか確かめてから、もう一度取り込んでください。',errors.length?errors:result,[],0);
-  });
+  },false);
   if(registeredIds.length){
     if(deferred)showMessage('warn',`${registeredIds.length}件を取り込みました。PDFはまだ作っていません`,errors.length?`${deferred}\n取り込めなかった資料 ${errors.length}件\n${reasons}`:deferred,errors.length?errors:null,[{label:'原稿を確認',view:'excel'}],0);
     else{
@@ -3580,34 +3624,34 @@ function workbookPdfStatusCell(w){
   const detail = latestPdfDetailForWorkbook(w);
   if (isNoNumericSheetsSource(w)) {
     const sheets = sheetNameList(w?.excludedVisibleSheets).length ? sheetNameList(w.excludedVisibleSheets) : sheetNameList(w?.availableVisibleSheets);
-    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('半角数字名のシート（1, 2 など）がありませんでした','attention')}</div><div class="pdf-status-detail">表示中の全シートなら取り込めます${sheets.length?`（シート：${escapeHtml(sheets.slice(0,4).join('、'))}${sheets.length>4?' ほか':''}）`:''}</div><div class="pdf-status-actions"><button class="btn primary" type="button" data-include-all-sheets="${escapeAttr(w?.workbookId||'')}">表示中の全シートで取り込む</button></div></div>`;
+    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('シート未一致','attention')}</div><div class="pdf-status-detail">半角数字名のシート（1, 2 など）がありませんでした。表示中の全シートなら取り込めます${sheets.length?`（シート：${escapeHtml(sheets.slice(0,4).join('、'))}${sheets.length>4?' ほか':''}）`:''}</div><div class="pdf-status-actions"><button class="btn primary" type="button" data-include-all-sheets="${escapeAttr(w?.workbookId||'')}">表示中の全シートで取り込む</button></div></div>`;
   }
   if (status === 'render-error') {
-    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('PDFにできませんでした','danger')}</div><div class="pdf-status-detail">${escapeHtml(splitTechnicalDetail(detail).main || '原稿を開いて保存し直してから、もう一度お試しください')}</div><div class="pdf-status-actions"><button class="btn secondary" type="button" data-render-source="${escapeAttr(w?.workbookId||'')}">もう一度PDFにする</button></div></div>`;
+    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('PDFにできませんでした','danger')}</div><div class="pdf-status-detail">${escapeHtml(splitTechnicalDetail(detail).main || '原稿を開いて保存し直してから、もう一度お試しください')}</div><div class="pdf-status-actions"><button class="btn secondary" type="button" data-render-source="${escapeAttr(w?.workbookId||'')}">もう一度PDFにする</button><button class="btn ghost" type="button" data-run-diagnostics>動作環境を診断</button></div></div>`;
   }
   if (status === 'missing') {
     // ファイルが見つからない原稿を「原稿更新あり／PDFを再作成してください」と
     // 案内していた。その指示どおり押しても、対象の絞り込みが missing を外すため
     // 何も起きず、同時にヒントは「すべての変換PDFは最新です。」と出ていた。
-    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('ファイルなし','danger')}</div><div class="pdf-status-detail">資料フォルダーにこのファイルがありません。名前を変えた・移動した・削除した場合は、下のボタンで別のファイルに付け替えてください。</div><div class="pdf-status-actions"><button class="btn secondary" type="button" data-relink-source="${escapeAttr(w?.workbookId||'')}">ファイルを付け替える</button></div></div>`;
+    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('ファイル欠損','danger')}</div><div class="pdf-status-detail">資料フォルダーに見つかりません。名前を変えたか移動したときは、いまのファイルに付け替えてください。</div><div class="pdf-status-actions"><button class="btn primary" type="button" data-relink-source="${escapeAttr(w?.workbookId||'')}">ファイルを付け替える</button></div></div>`;
   }
   if (status === 'rendering' || (renderJobActive && !isLatestPdfWorkbook(w) && status !== 'render-error')) {
-    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('PDF作成中','attention')}</div><div class="pdf-status-detail">このまま待つと、できた順に切り替わります</div></div>`;
+    return `<div class="pdf-status-stack"><div class="pdf-status-line">PDF作成中</div></div>`;
   }
   // 一度もPDFにしていない原稿を「原稿更新あり／PDFを再作成して更新を反映して
   // ください」と案内していた。登録した直後の全件がこれになるため、はじめて使う人は
   // 身に覚えのない更新と、存在しないPDFの再作成を指示される。作成日時の欄は「—」、
   // 押すボタンは「変換PDFを作成」なので、画面の中でも食い違っていた。
   if (!String(w?.lastRenderedAt || '').trim()) {
-    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('変換PDF未作成','attention')}</div><div class="pdf-status-detail">まだPDFにしていません。「変換PDFを作成」を押すと作成します</div></div>`;
+    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('未変換','attention')}</div></div>`;
   }
   if (!isLatestPdfWorkbook(w)) {
-    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('原稿更新あり','attention')}</div><div class="pdf-status-detail">PDFを再作成して更新を反映してください</div><div class="pdf-status-actions"><button class="btn secondary" type="button" data-render-source="${escapeAttr(w?.workbookId||'')}">最新の内容でPDFを更新</button></div></div>`;
+    return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('原稿更新あり','attention')}</div><div class="pdf-status-actions"><button class="btn secondary" type="button" data-render-source="${escapeAttr(w?.workbookId||'')}">最新の内容でPDFを更新</button></div></div>`;
   }
   const change = comparisonSummaryForWorkbook(w);
   const canCompare=String(changeSummaryFor(w?.workbookId)?.status||'')==='complete';
   const comparisonLine=change?(canCompare?`<button class="pdf-comparison-link" type="button" data-open-history="${escapeAttr(w?.workbookId||'')}" aria-label="${escapeAttr(`${workbookDisplayName(w)}、${change}、詳細を見る`)}"><span>${escapeHtml(change)}</span><strong>詳細を見る</strong></button>`:`<div class="pdf-status-detail">${escapeHtml(change)}</div>`):'';
-  return `<div class="pdf-status-stack"><div class="pdf-status-line">${badge('変換PDFは最新','ok')}</div>${comparisonLine}${excludedSheetsNoteHtml(w)}</div>`;
+  return `<div class="pdf-status-stack"><span class="sr-only">変換PDFは最新</span>${comparisonLine}${excludedSheetsNoteHtml(w)}</div>`;
 }
 
 function openWorkbookComparisonHistory(workbookId){
@@ -3665,12 +3709,18 @@ function diffFilteredSheets(){
 async function loadPackReview(options = {}){
   const pack=activePackRecord();if(!state||!configured()||!pack?.packId)return;
   const packId=String(pack.packId);
-  if(packReviewInFlight)return packReviewInFlight;
-  packReviewInFlight=api(`/api/v2/packs/${encodeURIComponent(packId)}/review`).then(response=>{
+  // 一式を切り替えた直後は、前の一式の応答を待たずに取り直す（待つと「状態を確認中」のまま残る）。
+  if(packReviewInFlight?.packId===packId)return packReviewInFlight.promise;
+  const request={packId,promise:null};packReviewInFlight=request;
+  request.promise=api(`/api/v2/packs/${encodeURIComponent(packId)}/review`).then(response=>{
     if(String(activePackRecord()?.packId||'')!==packId)return;
-    packReviewState=response.review||null;if(options.render!==false)renderPackReview();
-  }).catch(error=>{log('レビュー状態の確認でエラー',error.detail||error.message);}).finally(()=>{packReviewInFlight=null;});
-  return packReviewInFlight;
+    packReviewState=Object.assign({},response.review,{packId});if(options.render!==false)renderPackReview();
+  }).catch(error=>{
+    log('レビュー状態の確認でエラー',error.detail||error.message);
+    if(String(activePackRecord()?.packId||'')!==packId||String(packReviewState?.packId||'')===packId)return;
+    packReviewState={packId,loadFailed:true};if(options.render!==false)renderPackReview();
+  }).finally(()=>{if(packReviewInFlight===request)packReviewInFlight=null;});
+  return request.promise;
 }
 function diffCurrentSheet(){
   const sheets=asArray(diffViewState.detail?.sheets);
@@ -3685,7 +3735,7 @@ function diffUnitDisplayName(sheet){
   const after=String(sheet?.afterSheetName||'');
   const beforeLabel=before?sourceUnitReference(source,before):'';
   const afterLabel=after?sourceUnitReference(source,after):'';
-  if(beforeLabel&&afterLabel&&before!==after)return `${beforeLabel} → ${afterLabel}`;
+  if(beforeLabel&&afterLabel&&before!==after)return `${beforeLabel}から${afterLabel}`;
   return afterLabel||beforeLabel||String(sheet?.sheetName||'項目');
 }
 function diffMatchConfidenceLabel(sheet){
@@ -3738,7 +3788,9 @@ function ensureDiffPdfJs(){
       if(lib?.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=new URL('pdfjs/pdf.worker.min.mjs',location.href).href;
     }
     if(!lib?.getDocument)throw new Error('PDF.jsを利用できません。外部ライブラリを再配置してください。');
-    return lib;
+    // 日本語フォントを埋め込んでいないPDFは、文字コード表と標準フォントが無いと文字が描かれず白紙になる。
+    // getDocument を呼ぶ側は、必ず ...lib.fontOptions を渡す。
+    return {...lib,fontOptions:{cMapUrl:new URL('pdfjs/cmaps/',location.href).href,cMapPacked:true,standardFontDataUrl:new URL('pdfjs/standard_fonts/',location.href).href}};
   })().catch(error=>{diffPdfJsPromise=null;throw error;});
   return diffPdfJsPromise;
 }
@@ -3801,7 +3853,8 @@ async function fetchDiffPdfDocument(side,sheet,source=diffViewComputeSource()){
       url:apiUrl('/api/history/content-pdf',diffHistoryPdfParams(side,sheet,source)),
       httpHeaders:{'X-ReportBinder-Token':token,'Accept':'application/pdf'},
       disableRange:false,
-      disableStream:false
+      disableStream:false,
+      ...lib.fontOptions
     });
     try{return await loadingTask.promise;}
     catch(error){throw new Error('PDFを取得できませんでした。'+String(error?.message||''));}
@@ -4737,11 +4790,11 @@ async function toggleDiffSheetReviewed(button=$('diff-confirm-sheet')){
     renderDiffSummary();renderDiffSheetList();renderDiffPage();
   },false);
 }
-function setDiffPaneEmpty(side,message){
+function setDiffPaneEmpty(side,message,loading=false){
   const stage=$(`diff-${side}-stage`),empty=$(`diff-${side}-empty`);
   stage?.classList.toggle('hidden',!!message);
   empty?.classList.toggle('hidden',!message);
-  if(empty)empty.textContent=message||'';
+  if(empty){empty.textContent=message||'';empty.classList.toggle('ui-skeleton',!!message&&loading);}
 }
 function updateDiffStageScale(){
   if(!isDiffModalOpen())return;
@@ -4856,8 +4909,8 @@ function renderDiffPage(){
     diffBrowserPageCache.delete(key);diffBrowserPageCache.set(key,cached);
     setDiffBrowserProgress(false);paintDiffBrowserPage(cached);renderDiffSheetList();return;
   }
-  setDiffPaneEmpty('before',sheet.kind==='added'?`${beforeLabel}には存在しません`:'PDFを読み込んでいます…');
-  setDiffPaneEmpty('after',sheet.kind==='removed'?`${afterLabel}では削除されています`:'PDFを読み込んでいます…');
+  setDiffPaneEmpty('before',sheet.kind==='added'?`${beforeLabel}には存在しません`:'PDFを読み込んでいます',sheet.kind!=='added');
+  setDiffPaneEmpty('after',sheet.kind==='removed'?`${afterLabel}では削除されています`:'PDFを読み込んでいます',sheet.kind!=='removed');
   void buildDiffBrowserPage(sheet,diffViewState.pageIndex,serial).then(result=>{
     if(!result||serial!==diffBrowserRenderSerial||!isDiffModalOpen())return;
     cacheDiffBrowserPage(key,result);setDiffBrowserProgress(false);paintDiffBrowserPage(result);renderDiffSheetList();
@@ -4919,7 +4972,7 @@ function renderDiffDetail(detail){
   const workbookName=String(detail?.workbookName||getWorkbook(diffViewState.workbookId)?.displayName||'Excel');
   if($('diff-title'))$('diff-title').textContent=`差分詳細：${workbookName}`;
   const cmp=detail?.comparison||{},historical=String(cmp.scope||'')==='history';
-  if($('diff-subtitle'))$('diff-subtitle').textContent=`${historical?'比較元':'前回版'} ${formatDateTime(cmp.baselineAt)} → ${historical?'比較先':'現在版'} ${formatDateTime(cmp.currentAt)} ・ 表示ページをブラウザで比較`;
+  if($('diff-subtitle'))$('diff-subtitle').textContent=`${historical?'比較元':'前回版'} ${formatDateTime(cmp.baselineAt)}、${historical?'比較先':'現在版'} ${formatDateTime(cmp.currentAt)} ・ 表示ページをブラウザで比較`;
   if($('diff-before-label'))$('diff-before-label').textContent=historical?'比較元':'前回版';
   if($('diff-after-label'))$('diff-after-label').textContent=historical?'比較先':'現在版';
   const tabs=$('diff-mobile-tabs')?.querySelectorAll('button');
@@ -4948,8 +5001,8 @@ async function openDiffDetail(workbookId,opener,historyRange=null){
   $('diff-modal')?.classList.remove('hidden');document.body.style.overflow='hidden';
   if($('diff-title'))$('diff-title').textContent='差分詳細：'+workbookDisplayName(getWorkbook(id));
   if($('diff-subtitle'))$('diff-subtitle').textContent='比較情報を読み込んでいます。';
-  if($('diff-sheet-list'))$('diff-sheet-list').innerHTML='<div class="empty-state">読み込んでいます。</div>';
-  setDiffPaneEmpty('before','比較情報を読み込んでいます。');setDiffPaneEmpty('after','比較情報を読み込んでいます。');$('diff-close')?.focus();
+  if($('diff-sheet-list'))$('diff-sheet-list').innerHTML=skeletonHtml('ページの一覧を読み込んでいます。');
+  setDiffPaneEmpty('before','比較情報を読み込んでいます。',true);setDiffPaneEmpty('after','比較情報を読み込んでいます。',true);$('diff-close')?.focus();
   const requestPath=diffDetailRequestPath();
   // 比較情報の取得と並行してPDF.js・差分Workerを準備し、初回ページの開始待ちを短くする。
   const detailRequest=fetchDiffDetailResponse(requestPath,id);
@@ -4990,7 +5043,7 @@ async function saveSourceMetadata(sourceId, patch, control) {
 function activeSourceRequirements(){return asArray(activePackRecord()?.sourceRequirements);}
 function renderSourceRequirementStatus(workbooks=workbooksForActivePreset()){
   const box=$('source-requirement-status');if(!box)return;const requirements=activeSourceRequirements();box.classList.toggle('hidden',requirements.length===0);if(!requirements.length){box.innerHTML='';return;}
-  const rows=requirements.map(requirement=>{const assigned=asArray(workbooks).find(w=>String(w?.requirementId||'')===String(requirement?.requirementId||''));let stateLabel='未提出',stateClass=requirement?.required===false?'neutral':'danger';if(assigned){if(String(assigned.status||'')==='missing'){stateLabel='ファイルなし';stateClass='danger';}else if(isLatestPdfWorkbook(assigned)){stateLabel='提出・変換済み';stateClass='ok';}else{stateLabel='提出済み・変換待ち';stateClass='attention';}}const details=[requirement.ownerDepartment||'',requirement.dueDate?`期限 ${formatDateOnly(requirement.dueDate)}`:'',requirement.required===false?'任意':'必須'].filter(Boolean).join('・');return `<div class="source-requirement-item ${assigned?'assigned':'unassigned'}"><div><strong>${escapeHtml(requirement.displayName||'必要原稿')}</strong><span>${escapeHtml(details)}</span></div><div><span class="badge ${stateClass}">${escapeHtml(stateLabel)}</span><small>${escapeHtml(assigned?workbookDisplayName(assigned):'登録後、原稿設定から割り当てます')}</small></div></div>`;});
+  const rows=requirements.map(requirement=>{const assigned=asArray(workbooks).find(w=>String(w?.requirementId||'')===String(requirement?.requirementId||''));let stateLabel='未提出',stateClass=requirement?.required===false?'neutral':'danger';if(assigned){if(String(assigned.status||'')==='missing'){stateLabel='ファイル欠損';stateClass='danger';}else if(isLatestPdfWorkbook(assigned)){stateLabel='提出・変換済み';stateClass='ok';}else{stateLabel='提出済み・変換待ち';stateClass='attention';}}const details=[requirement.ownerDepartment||'',requirement.dueDate?`期限 ${formatDateOnly(requirement.dueDate)}`:'',requirement.required===false?'任意':'必須'].filter(Boolean).join('・');return `<div class="source-requirement-item ${assigned?'assigned':'unassigned'}"><div><strong>${escapeHtml(requirement.displayName||'必要原稿')}</strong><span>${escapeHtml(details)}</span></div><div><span class="badge ${stateClass}">${escapeHtml(stateLabel)}</span><small>${escapeHtml(assigned?workbookDisplayName(assigned):'登録後、原稿設定から割り当てます')}</small></div></div>`;});
   const complete=rows.length&&requirements.every(requirement=>requirement.required===false||asArray(workbooks).some(w=>String(w?.requirementId||'')===String(requirement?.requirementId||'')&&String(w?.status||'')!=='missing'));
   box.innerHTML=`<div class="source-requirement-title"><strong>必要原稿</strong><span>${complete?'必須原稿はすべて提出済みです':'未提出の必須原稿があります'}</span></div><div class="source-requirement-list">${rows.join('')}</div>`;
 }
@@ -5000,8 +5053,8 @@ function sourceSettingsHtml(w){
   const requirementSelect=requirements.length?`<label class="source-requirement-label">必要原稿<select class="source-requirement-select" data-source-requirement="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}の必要原稿"><option value="">割り当てなし</option>${requirements.map(item=>{const rid=String(item.requirementId||''),occupied=assignedElsewhere.get(rid);return `<option value="${escapeAttr(rid)}" ${rid===requirementId?'selected':''} ${occupied?'disabled':''}>${escapeHtml(item.displayName||'必要原稿')}${item.required===false?'（任意）':'（必須）'}${occupied?`・${escapeHtml(occupied)}へ割当済み`:''}</option>`;}).join('')}</select></label>`:'';
   const targetOptions=activeTargetDefinitions().map(target=>`<option value="${escapeAttr(target.targetId)}" ${defaultTarget===String(target.targetId)?'selected':''}>${escapeHtml(target.displayName||target.targetId)}</option>`).join('');
   const sheetSelection=sourceType==='excel'?String(w?.excelSheetSelectionMode||'all-visible'):'all-visible';
-  const sheetSelectionControl=sourceType==='excel'?`<label class="source-sheet-selection-label"><span>ExcelシートのPDF化対象<small>半角数字だけの表示シートが既定です。必要なら表示中の全シートへ変更できます。</small></span><select class="source-sheet-selection" data-source-sheet-selection="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}のExcelシートPDF化対象"><option value="numeric-only" ${sheetSelection==='numeric-only'?'selected':''}>半角数字だけの表示シート（既定）</option><option value="all-visible" ${sheetSelection==='all-visible'?'selected':''}>表示中の全シート</option></select></label>`:'';
-  return `<details class="source-advanced-settings" data-source-settings-details="${escapeAttr(id)}" ${expandedSourceSettings.has(id)?'open':''}><summary>原稿の扱いを変更</summary><div class="source-settings" aria-label="原稿の詳細設定">${requirementSelect}${sheetSelectionControl}<label class="source-owner-label"><span>担当部署（任意）<small>進捗一覧に表示する管理用メモです</small></span><input class="source-owner-input" type="text" maxlength="120" value="${escapeAttr(owner)}" placeholder="例：営業部" data-source-owner="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}の担当部署"></label><label class="source-required-label"><input type="checkbox" data-source-required="${escapeAttr(id)}" ${required?'checked':''}><span>提出用PDFに必須<small>未作成・更新あり・エラーの間は提出用PDFを出力しません</small></span></label><label class="source-default-target-label"><span>更新で増えたページの追加先<small>既に並べたページは移動しません</small></span><select class="source-default-target" data-source-default-target="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}の追加ページ配置"><option value="unassigned" ${defaultTarget==='unassigned'?'selected':''}>一式の既定：${escapeHtml(activePackDefaultTargetLabel())}</option>${targetOptions}</select></label></div></details>`;
+  const sheetSelectionControl=sourceType==='excel'?`<label class="source-sheet-selection-label"><span>ExcelシートのPDF化対象</span><select class="source-sheet-selection" data-source-sheet-selection="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}のExcelシートPDF化対象"><option value="numeric-only" ${sheetSelection==='numeric-only'?'selected':''}>半角数字だけの表示シート（既定）</option><option value="all-visible" ${sheetSelection==='all-visible'?'selected':''}>表示中の全シート</option></select></label>`:'';
+  return `<details class="source-advanced-settings" data-source-settings-details="${escapeAttr(id)}" ${expandedSourceSettings.has(id)?'open':''}><summary>原稿の扱いを変更</summary><div class="source-settings" aria-label="原稿の詳細設定">${requirementSelect}${sheetSelectionControl}<label class="source-owner-label"><span>担当部署（任意）</span><input class="source-owner-input" type="text" maxlength="120" value="${escapeAttr(owner)}" placeholder="例：営業部" data-source-owner="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}の担当部署"></label><label class="source-required-label"><input type="checkbox" data-source-required="${escapeAttr(id)}" ${required?'checked':''}><span>提出用PDFに必須<small>未作成・更新あり・エラーの間は提出用PDFを出力しません</small></span></label><label class="source-default-target-label"><span>更新で増えたページの追加先<small>既に並べたページは移動しません</small></span><select class="source-default-target" data-source-default-target="${escapeAttr(id)}" aria-label="${escapeAttr(workbookDisplayName(w))}の追加ページ配置"><option value="unassigned" ${defaultTarget==='unassigned'?'selected':''}>一式の既定：${escapeHtml(activePackDefaultTargetLabel())}</option>${targetOptions}</select></label></div></details>`;
 }
 function syncDiffScroll(source,target){
   if(diffSyncingScroll||diffViewState.mode!=='side'||!source||!target)return;
@@ -5013,17 +5066,26 @@ function syncDiffScroll(source,target){
   requestAnimationFrame(()=>{diffSyncingScroll=false;});
 }
 
+// 原稿1件の中身を短く表す。まだPDFにしていない原稿は、枚数が分からないので種類だけにする。
+function sourceContentText(w){
+  const pages=asArray(state?.structure?.pages).filter(p=>String(p?.workbookId||'')===String(w?.workbookId||''));
+  if(!pages.length)return '';
+  if(sourceTypeValue(w)!=='excel')return ` · ${pages.length}ページ`;
+  const sheets=new Set(pages.map(p=>String(p?.sheetName||p?.pageId||''))).size;
+  return ` · ${String(w?.excelSheetSelectionMode||'all-visible')==='numeric-only'?'数字シート':'全シート'} ${sheets}枚`;
+}
 function renderWorkbooks() {
   queueMicrotask(syncSourcePanelDensity);
   const list=workbooksForActivePreset();const box=$('workbook-list');if(!box)return;const summary=$('workbook-selection-summary');
   renderSourceRequirementStatus(list);
-  if(!list.length){box.className='table-shell empty-state';box.textContent='取り込んだ原稿はまだありません。';selectedWorkbooks.clear();lastWorkbookRangeAnchor='';if(summary)summary.textContent='0件中 0件を選択';syncWorkbookSelectionUi();return;}
+  if(!list.length){box.className='table-shell empty-state';box.textContent='取り込んだ原稿はまだありません。';selectedWorkbooks.clear();lastWorkbookRangeAnchor='';if(summary)summary.textContent='0件';syncWorkbookSelectionUi();return;}
   selectedWorkbooks=new Set([...selectedWorkbooks].filter(id=>list.some(w=>String(w.workbookId)===String(id))));const allSelected=list.every(w=>selectedWorkbooks.has(String(w.workbookId||''))),someSelected=list.some(w=>selectedWorkbooks.has(String(w.workbookId||'')));
-  box.className='table-shell';box.innerHTML=`<table class="data-table workbook-table"><thead><tr><th class="check-col"><label class="check-tap"><input type="checkbox" data-select-all-workbooks ${allSelected?'checked':''} aria-label="取り込んだ原稿をすべて選択"></label></th><th>原稿ファイル</th><th class="pdf-status-col">変換PDFの状態</th></tr></thead><tbody>${list.map(w=>{const id=String(w.workbookId||''),checked=selectedWorkbooks.has(id),renderedAt=formatDateTime(w.lastRenderedAt||'');return `<tr data-workbook-row class="${checked?'selected-row':''} ${w.status==='render-error'?'error-row':''}"><td class="check-col"><input type="checkbox" data-workbook-check value="${escapeAttr(id)}" ${checked?'checked':''} aria-label="${escapeAttr(workbookDisplayName(w))}を選択"></td><td><div class="file-name-cell"><span class="file-icon ${escapeAttr(sourceTypeValue(w))}">${iconUse(sourceIconId(w))}</span><div class="source-file-detail"><div class="source-name-line"><strong title="${escapeAttr(workbookDisplayName(w))}">${escapeHtml(workbookDisplayName(w))}</strong>${sourceTypeBadge(w)}</div><div class="file-meta" title="最後に変換PDFを作成した日時">変換PDF作成日時：${escapeHtml(renderedAt)}</div>${lockHintHtml(w)}${sourceSettingsHtml(w)}</div></div></td><td class="pdf-status-col">${workbookPdfStatusCell(w)}</td></tr>`;}).join('')}</tbody></table>`;
-  if(summary)summary.textContent=`${list.length}件中 ${selectedWorkbooks.size}件を選択`;const selectAll=box.querySelector('[data-select-all-workbooks]');if(selectAll){selectAll.indeterminate=someSelected&&!allSelected;selectAll.addEventListener('change',e=>{selectedWorkbooks=e.target.checked?new Set(list.map(w=>String(w.workbookId||'')).filter(Boolean)):new Set();lastWorkbookRangeAnchor='';syncWorkbookSelectionUi();renderWorkbooks();});}
+  box.className='table-shell';box.innerHTML=`<table class="data-table workbook-table"><thead><tr><th class="check-col"><label class="check-tap"><input type="checkbox" data-select-all-workbooks ${allSelected?'checked':''} aria-label="取り込んだ原稿をすべて選択"></label></th><th>原稿ファイル</th><th class="pdf-status-col">変換PDFの状態</th></tr></thead><tbody>${list.map(w=>{const id=String(w.workbookId||''),checked=selectedWorkbooks.has(id),renderedAt=formatDateTime(w.lastRenderedAt||'');return `<tr data-workbook-row class="${checked?'selected-row':''} ${w.status==='render-error'?'error-row':''}"><td class="check-col"><input type="checkbox" data-workbook-check value="${escapeAttr(id)}" ${checked?'checked':''} aria-label="${escapeAttr(workbookDisplayName(w))}を選択"></td><td><div class="source-file-detail"><div class="source-name-line"><strong title="${escapeAttr(workbookDisplayName(w))}">${escapeHtml(workbookDisplayName(w))}</strong></div><div class="file-meta" title="変換PDF作成日時：${escapeAttr(renderedAt)}">${sourceTypeBadge(w)}${escapeHtml(sourceContentText(w))}</div>${lockHintHtml(w)}${sourceSettingsHtml(w)}</div></td><td class="pdf-status-col">${workbookPdfStatusCell(w)}</td></tr>`;}).join('')}</tbody></table>`;
+  if(summary)summary.textContent=`${list.length}件`;const selectAll=box.querySelector('[data-select-all-workbooks]');if(selectAll){selectAll.indeterminate=someSelected&&!allSelected;selectAll.addEventListener('change',e=>{selectedWorkbooks=e.target.checked?new Set(list.map(w=>String(w.workbookId||'')).filter(Boolean)):new Set();lastWorkbookRangeAnchor='';syncWorkbookSelectionUi();renderWorkbooks();});}
   box.querySelectorAll('[data-workbook-check]').forEach(ch=>ch.addEventListener('click',e=>{e.stopPropagation();handleWorkbookCheckboxToggle(ch,e.shiftKey);renderWorkbooks();}));box.querySelectorAll('[data-open-history]').forEach(btn=>btn.addEventListener('click',e=>{e.stopPropagation();openWorkbookComparisonHistory(btn.dataset.openHistory||'');}));
   box.querySelectorAll('[data-relink-source]').forEach(btn=>btn.addEventListener('click',e=>{e.stopPropagation();openRelinkDialog(btn.dataset.relinkSource||'',btn);}));
   box.querySelectorAll('[data-render-source]').forEach(btn=>btn.addEventListener('click',e=>{e.stopPropagation();void renderWorkbookIds([btn.dataset.renderSource||''],btn);}));
+  box.querySelectorAll('[data-run-diagnostics]').forEach(btn=>btn.addEventListener('click',e=>{e.stopPropagation();void runSystemDiagnostics(btn);}));
   box.querySelectorAll('[data-include-all-sheets]').forEach(btn=>btn.addEventListener('click',e=>{e.stopPropagation();void switchSourceSheetMode([btn.dataset.includeAllSheets||''],'all-visible',btn);}));
   box.querySelectorAll('[data-source-owner]').forEach(input=>input.addEventListener('change',()=>saveSourceMetadata(input.dataset.sourceOwner,{ownerDepartment:input.value},input)));
   box.querySelectorAll('[data-source-required]').forEach(input=>input.addEventListener('change',()=>saveSourceMetadata(input.dataset.sourceRequired,{required:input.checked},input)));
@@ -5071,11 +5133,16 @@ function summarizeRenderResults(results) {
   }
   if (warnings.length) {
     const shown = warnings.slice(0, 6).join('\n');
-    const more = warnings.length > 6 ? `\n…ほか ${warnings.length - 6}件。「1. 原稿をそろえる」の「取り込んだ原稿」で、対象の行を確かめてください` : '';
-    return {kind:'warn', title:'PDFを作成しました。気になる点があります', message: shown + more, detail:list};
+    const more = warnings.length > 6 ? `\nほか ${warnings.length - 6}件。「1. 原稿をそろえる」の「取り込んだ原稿」で、対象の行を確かめてください` : '';
+    return {kind:'warn', title:'原稿をPDFに変換しました。気になる点があります', message: shown + more, detail:list};
   }
-  if (list.length) return {kind:'ok', title:'PDFを作成しました', message:`${list.length}件の原稿を処理しました。`, detail:list};
+  if (list.length) return {kind:'ok', title:'原稿の取り込みが完了しました', message:`${list.length}件の原稿をPDFに変換しました。次は順番とページを整えます。`, detail:list};
   return {kind:'ok', title:'PDF作成は不要です', message:'対象はありません。', detail:null};
+}
+function focusWorkbookRow(workbookId){
+  setActiveView('excel');
+  const row=document.querySelector(`[data-workbook-check][value="${CSS.escape(String(workbookId||''))}"]`)?.closest('tr');if(!row)return;
+  row.scrollIntoView({block:'center'});row.querySelector('.pdf-status-actions button')?.focus({preventScroll:true});
 }
 async function renderWorkbookIds(ids, btn, options={}) {
   let workbookIds=normalizeWorkbookIdListForActivePreset(ids);let onlyUpdated=!!options.onlyUpdated&&!workbookIds.length;const activeWorkbooks=workbooksForActivePreset().filter(w=>String(w.status||'')!=='missing');
@@ -5083,18 +5150,17 @@ async function renderWorkbookIds(ids, btn, options={}) {
   if(!workbookIds.length&&!onlyUpdated){hideProgressPanel();showMessage(activeWorkbooks.length?'ok':'warn',activeWorkbooks.length?'変換PDF作成が必要な原稿はありません':'取り込んだ原稿がありません',activeWorkbooks.length?'取り込んだ原稿の変換PDFは最新です。':'先に資料を取り込んでください。');return;}
   renderJobActive=true;activeRenderJobId='';activeRenderCancelRequested=false;activeRenderJobStatus=null;const estimateTotal=workbookIds.length||defaultPdfTargetWorkbookIds().length||(onlyUpdated?activeWorkbooks.length:0);const startMessage=options.startMessage||(onlyUpdated?'PDF作成対象を確認しています。':`${workbookIds.length}件の原稿をPDF変換します。`);
   updateProgressPanel({status:'queued',total:estimateTotal,completed:0,failed:0,percent:0,message:startMessage});updateRenderTargetUi();
-  try{await runBusy(btn,async()=>{hideErrorPanel();showMessage('','PDF作成を開始しています',startMessage);const body={packId:activePackId};if(workbookIds.length)body.sourceIds=workbookIds;if(onlyUpdated)body.onlyUpdated=true;
+  try{await runBusy(btn,async()=>{hideErrorPanel();hideMessage();const body={packId:activePackId};if(workbookIds.length)body.sourceIds=workbookIds;if(onlyUpdated)body.onlyUpdated=true;
     const started=options.startedJob||await api('/api/v2/sources/render/start',{method:'POST',body});const job=normalizeRenderJobFromStart(started);const jobId=assertJobId(job,started);activeRenderJobId=jobId;updateProgressPanel(Object.assign({total:estimateTotal,completed:0,failed:0},job));const finished=await waitForRenderJob(jobId);const appendedIds=asArray(finished.results).flatMap(r=>asArray(r?.sheetSync?.insertedAtEndPageIds)).map(String).filter(Boolean);setHighlightedPages(appendedIds);await refresh();selectedWorkbooks.clear();lastWorkbookRangeAnchor='';renderAll();await loadFiles(null);
     const msg=summarizeRenderResults(finished.results||[]);const hasErrors=finished.status==='failed'||finished.status==='completed-with-errors'||asArray(finished.errors).length>0;
-    // 数字シートが無いだけの原稿は失敗として扱わず、全シートで取り込み直すボタンを添える。
-    const sheetChoice=asArray(finished.errors).filter(isNoNumericSheetsError),sheetChoiceIds=sheetChoice.map(e=>String(e?.workbookId||'')).filter(Boolean),otherErrors=asArray(finished.errors).filter(e=>!isNoNumericSheetsError(e));
-    if(finished.status==='cancelled'){showMessage('warn','PDF作成を中止しました',finished.message||'未処理の原稿を残して停止しました。',finished.results||finished);setTimeout(hideProgressPanel,2400);}
-    else if(sheetChoice.length&&!otherErrors.length){showMessage('warn','半角数字名のシート（1, 2 など）がありませんでした',`${sheetChoice.length}件のExcelが対象です。表示中の全シートなら取り込めます。`,null,sheetChoiceIds.length?[{label:'表示中の全シートで取り込む',primary:true,emphasis:true,handler:()=>switchSourceSheetMode(sheetChoiceIds,'all-visible')}]:[],0);setTimeout(hideProgressPanel,1800);}
+    // 原稿ごとの失敗は、その行に理由と直すボタンを出す。同じ内容を上の帯で繰り返さない。
+    const rowErrorIds=asArray(finished.errors).map(e=>String(e?.workbookId||'')).filter(id=>getWorkbook(id));
+    if(finished.status==='cancelled'){showMessage('warn','原稿のPDF変換を中止しました',finished.message||'未処理の原稿を残して停止しました。',finished.results||finished);setTimeout(hideProgressPanel,2400);}
+    else if(rowErrorIds.length){hideMessage();hideProgressPanel();focusWorkbookRow(rowErrorIds[0]);}
     else if(finished.status==='failed')showMessage('danger','PDF作成が停止しました',userFriendlyError(finished.message||'PDF作成を完了できませんでした。'),finished.errors||finished);
-    else if(asArray(finished.errors).length)showMessage('danger','PDFにできない原稿があります',`${otherErrors.length||finished.failed}件の原稿をPDFにできませんでした。`,otherErrors.length?otherErrors:finished.errors,
-      [{label:'動作環境を診断',primary:true,handler:()=>runSystemDiagnostics($('run-diagnostics-btn'))},{label:'原稿を確認',view:'excel'}], 0);
+    else if(asArray(finished.errors).length)showMessage('danger','PDFにできない原稿があります',`${finished.failed||asArray(finished.errors).length}件の原稿をPDFにできませんでした。`,finished.errors);
     else{const placed=pagesForActivePreset().some(p=>!isUnassignedPage(p)),endCount=placed?asArray(finished.results).reduce((n,r)=>n+Number(r?.sheetSync?.insertedAtEndCount||0),0):0;const suffix=endCount?`\n新しい${endCount}ページを末尾に追加しました。`:'';const actions=[{label:'次へ：順番とページを整える',primary:true,view:'pages',handler:endCount?scrollToHighlightedPages:null}];if(endCount)actions.push({label:'半角数字順に並べ直す',view:'pages',handler:sortPagesByNumericSheet});showMessage(msg.kind,msg.title,msg.message+suffix,msg.detail,actions,0);setTimeout(hideProgressPanel,1800);}
-    if(hasErrors&&!(sheetChoice.length&&!otherErrors.length))updateProgressPanel(finished);
+    if(hasErrors&&!rowErrorIds.length)updateProgressPanel(finished);
   },false);}finally{renderJobActive=false;activeRenderJobId='';activeRenderCancelRequested=false;activeRenderJobStatus=null;const cancel=$('progress-cancel');if(cancel)cancel.hidden=true;updateRenderTargetUi();}
 }
 
@@ -5132,22 +5198,14 @@ function updateRenderTargetUi() {
     else if (info.mode === 'needed') btn.textContent = `必要な${info.count}件の変換PDFを作成`;
     else btn.textContent = '変換PDFを作成';
     // 変換中に「必要なN件…」のままだと、まだ押していないように見える。
-    if (renderJobActive) btn.textContent = 'PDF変換中…';
+    if (renderJobActive) btn.textContent = renderJobProgressText();
     // 作るものが無いときは、押せないボタンを置いたままにしない。
     btn.classList.toggle('hidden', info.mode === 'none' && !renderJobActive);
   }
   syncIntakePrimaryButtons();
-  const sheetChoiceCount = workbooksForActivePreset().filter(isNoNumericSheetsSource).length;
   if (hint) {
-    hint.classList.remove('target-selected', 'target-needed', 'target-none');
-    hint.classList.add(info.mode === 'selected' ? 'target-selected' : (info.mode === 'needed' ? 'target-needed' : 'target-none'));
-    if (info.mode === 'selected') hint.textContent = `選んだ ${info.count}件の変換PDFを作成します。`;
-    else if (info.mode === 'needed') hint.textContent = `${info.count}件がまだPDFになっていません。ボタンを押すと必要な分だけ作成します。`;
-    // 見つからない原稿を数えずに「すべて最新」と言うと、赤い「ファイルなし」が
-    // 並んでいる横で矛盾した案内が出る。件数を先に伝える。
-    else if (missingCount) hint.textContent = `${missingCount}件の原稿はファイルが見つかりません。ファイルを付け替えるか、一覧から外してください。`;
-    else if (sheetChoiceCount) hint.textContent = `${sheetChoiceCount}件は半角数字名のシートがありません。「表示中の全シートで取り込む」を押すとPDFにできます。`;
-    else hint.textContent = activeCount ? 'すべての変換PDFは最新です。' : '取り込んだ原稿はまだありません。';
+    // 件数はボタンが、理由は各行が示す。対象が1件も無いときだけ伝える。
+    hint.textContent = activeCount || missingCount ? '' : '取り込んだ原稿はまだありません。';
   }
 }
 async function renderSelectedWorkbooks(btn) {
@@ -5370,7 +5428,7 @@ function renderPages() {
   const scrollSnap=capturePageBoardScroll();selectedPages=new Set([...selectedPages].filter(id=>allPages.some(p=>resolvedPageId(p)===id)));
   // 出力先が決まっていないページの案内は、盤面の外の renderPagesRescue() が出す。
   const banners=[];
-  if(needsPdf.length&&allPages.length)banners.push(`<div class="page-status-banner"><div><strong>まだPDFになっていない原稿が ${needsPdf.length}件あります</strong><span>PDFにすると、ここで中身を確かめられます。</span></div><button class="btn secondary compact" type="button" data-page-go-source>1. 原稿をそろえる へ</button></div>`);
+  if(needsPdf.length&&allPages.length)banners.push(`<div class="page-status-banner"><div><strong>まだPDFになっていない原稿が ${needsPdf.length}件あります</strong></div><button class="btn secondary compact" type="button" data-page-go-source>1. 原稿をそろえる へ</button></div>`);
   const firstTargetName=String(activeTargetDefinitions()[0]?.displayName||'本体');
   const panels=[{volume:'none',title:'未振り分け（出力しない）',description:'出力先へ移したページだけが、提出用PDFに入ります。'},...activeTargetDefinitions().map(target=>({volume:targetVolume(target.targetId),title:targetTitleText(target),description:targetIsSeparateBook(target)?`「${firstTargetName}」とは別のPDFになります。巻末には付きません。`:'上から順に綴じます。'}))];
   if(activePageVolume!=='all'&&!panels.some(panel=>panel.volume===activePageVolume))activePageVolume='all';
@@ -5604,9 +5662,9 @@ function spreadCellHtml(cell,panel,page,visible){
   const continues=cell.partCount>1&&cell.partIndex<cell.partCount&&cell.position%2===1;
   const label=`${pageText}、${seqText}、${displayTitle}${partText?` ${partText}`:''}。クリックで選択、Enterでプレビュー`;
   const paper=cell.unknown
-    ?`<div class="page-thumb-paper spread-paper spread-paper-unknown" aria-hidden="true"><span class="page-thumb-placeholder">${pagePreviewAvailable(page)?'頁数を確認中':'PDF未作成'}</span></div>`
-    :`<div class="page-thumb-paper spread-paper" aria-hidden="true"><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(cell.sourcePdfPageNumber)}"></canvas><span class="page-thumb-placeholder">${pagePreviewAvailable(page)?'読み込み中':'PDF未作成'}</span></div>`;
-  return `<div role="option" tabindex="-1" aria-selected="${selected}" class="spread-cell spread-${cell.position%2===1?'right':'left'} ${band} ${cell.unknown?'spread-cell-unknown':''} ${cell.uncertain?'spread-cell-uncertain':''} ${visible?'':'spread-cell-dimmed'} ${selected?'selected-row':''} ${highlighted?'new-page-row':''}" data-page-id="${escapeAttr(pid)}" data-spread-position="${escapeAttr(cell.position)}" aria-label="${escapeAttr(label)}" title="${escapeAttr(`${displayTitle}\n${source}`)}">${paper}<div class="spread-cell-head"><b>${escapeHtml(pageText)}</b><span>${escapeHtml(seqText)}</span></div><div class="spread-cell-name"><strong>${escapeHtml(displayTitle)}</strong>${partText?`<span class="spread-part">${escapeHtml(partText)}</span>`:''}${blocked?'<span class="spread-warning" title="直すところがあります">まだ作成できません</span>':''}</div><div class="spread-cell-source">${escapeHtml(source)}</div>${continues?'<div class="spread-continues">→ 次の見開きへ続く</div>':''}</div>`;
+    ?`<div class="page-thumb-paper spread-paper spread-paper-unknown" aria-hidden="true"><span class="page-thumb-placeholder ${pagePreviewAvailable(page)?'ui-skeleton':''}">${pagePreviewAvailable(page)?'頁数を確認中':'PDF未作成'}</span></div>`
+    :`<div class="page-thumb-paper spread-paper" aria-hidden="true"><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(cell.sourcePdfPageNumber)}"></canvas><span class="page-thumb-placeholder ${pagePreviewAvailable(page)?'ui-skeleton':''}">${pagePreviewAvailable(page)?'読み込み中':'PDF未作成'}</span></div>`;
+  return `<div role="option" tabindex="-1" aria-selected="${selected}" class="spread-cell spread-${cell.position%2===1?'right':'left'} ${band} ${cell.unknown?'spread-cell-unknown':''} ${cell.uncertain?'spread-cell-uncertain':''} ${visible?'':'spread-cell-dimmed'} ${selected?'selected-row':''} ${highlighted?'new-page-row':''}" data-page-id="${escapeAttr(pid)}" data-spread-position="${escapeAttr(cell.position)}" aria-label="${escapeAttr(label)}" title="${escapeAttr(`${displayTitle}\n${source}`)}">${paper}<div class="spread-cell-head"><b>${escapeHtml(pageText)}</b><span>${escapeHtml(seqText)}</span></div><div class="spread-cell-name"><strong>${escapeHtml(displayTitle)}</strong>${partText?`<span class="spread-part">${escapeHtml(partText)}</span>`:''}${blocked?'<span class="spread-warning" title="直すところがあります">まだ作成できません</span>':''}</div><div class="spread-cell-source">${escapeHtml(source)}</div>${continues?'<div class="spread-continues">次の見開きへ続く</div>':''}</div>`;
 }
 function spreadVolumeContentHtml(panel,pages,visibleIds){
   const volume=panel.volume,ready=volumeReadiness(volume),laneIds=pages.map(resolvedPageId);
@@ -5617,7 +5675,7 @@ function spreadVolumeContentHtml(panel,pages,visibleIds){
   const layout=buildSpreadLayout(laneIds,asArray(ready?.snapshot?.physicalPages),{pending:!!ready?.physicalPagesPending});
   const pageMap=new Map(pages.map(page=>[resolvedPageId(page),page]));
   const time=spreadReadinessTimeText();
-  const fresh=layout.uncertainReason==='pending'||layout.uncertainReason==='stale'?'<span class="spread-freshness pending">頁・左右を更新中…</span>':time?`<span class="spread-freshness">頁・左右は ${escapeHtml(time)} 時点</span>`:'';
+  const fresh=layout.uncertainReason==='pending'||layout.uncertainReason==='stale'?'<span class="spread-freshness pending">頁・左右を更新中</span>':time?`<span class="spread-freshness">頁・左右は ${escapeHtml(time)} 時点</span>`:'';
   const notes=[];
   if(layout.unknownPageIds.length){const first=layout.cells.find(cell=>cell.unknown);notes.push(`<div class="spread-note">頁数がわからないページが ${layout.unknownPageIds.length}件あります（PDF未作成など）。${escapeHtml(`${panel.title}${(first?.laneIndex??0)+1}`)} から後ろの頁・左右は未確定です。</div>`);}
   else if(layout.uncertainFrom)notes.push('<div class="spread-note">並びの変更を反映しています。読み直しが終わるまで、頁・左右は未確定です。</div>');
@@ -5669,7 +5727,7 @@ function pdfImageSheetHtml(entry,position,panel,page,visible,clampedEnd=false){
     // 古い変換PDF（原稿更新後に未再変換）も描く。白紙より実際に近く、並びの確認には使える。
     const allowStale=!pagePreviewAvailable(page)?' data-thumbnail-allow-stale="1"':'';
     const ratio=pdfImagePaperRatios.get(pageThumbnailCacheKey(page,entry.sourcePdfPageNumber));
-    paper=`<div class="page-thumb-paper pdf-image-paper" aria-hidden="true"${ratio?` style="aspect-ratio:${escapeAttr(ratio)}"`:''}><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(entry.sourcePdfPageNumber)}"${allowStale}></canvas><span class="page-thumb-placeholder">読み込み中</span>${stale?'<span class="pdf-image-stale-band">原稿が更新されています（変換PDFが古い）</span>':''}${entry.unknown?'<span class="pdf-image-checking">頁数確認中</span>':''}${errorBadge}</div>`;
+    paper=`<div class="page-thumb-paper pdf-image-paper" aria-hidden="true"${ratio?` style="aspect-ratio:${escapeAttr(ratio)}"`:''}><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(entry.sourcePdfPageNumber)}"${allowStale}></canvas><span class="page-thumb-placeholder ui-skeleton">読み込み中</span>${stale?'<span class="pdf-image-stale-band">原稿が更新されています（変換PDFが古い）</span>':''}${entry.unknown?'<span class="pdf-image-checking">頁数確認中</span>':''}${errorBadge}</div>`;
   }
   const label=`${caption}${stale?'、変換PDFが古い':''}${hasPdf?'':'、PDF未作成'}${entry.unknown&&hasPdf?'、頁数確認中':''}。クリックで選択、Enterでプレビュー`;
   return `<div role="option" tabindex="-1" aria-selected="${selected}" class="pdf-image-sheet ${stale?'pdf-image-stale':''} ${hasPdf?'':'pdf-image-unknown'} ${visible?'':'pdf-image-dimmed'} ${selected?'selected-row':''} ${highlighted?'new-page-row':''}" data-page-id="${escapeAttr(pid)}" data-pdf-image-position="${escapeAttr(position)}" data-source-page="${escapeAttr(hasPdf?entry.sourcePdfPageNumber:0)}" aria-label="${escapeAttr(label)}" title="${escapeAttr(`${displayTitle}${partText}\n${source}`)}">${paper}<div class="pdf-image-caption">${escapeHtml(caption)}</div>${clampedEnd?'<div class="pdf-image-range-note">使用ページ範囲の終わりが、変換PDFのページ数を超えています（存在するページまで表示）</div>':''}</div>`;
@@ -5681,7 +5739,7 @@ function pdfImageVolumeContentHtml(panel,pages,visibleIds){
   const index=`<div class="spread-lane-index" data-volume="${escapeAttr(volume)}" hidden>${laneIds.map(id=>filteredOutPageHtml(id,false)).join('')}</div>`;
   const fileName=String(ready?.snapshot?.outputFileName||'');
   // 「全体」では出力先ごとに別ファイルとして区切る。
-  const fileBreak=activePageVolume==='all'?`<div class="pdf-image-file-break" role="separator">―― ここから ${escapeHtml(fileName||`${panel.title}（提出用PDF）`)} ――</div>`:'';
+  const fileBreak=activePageVolume==='all'?`<div class="pdf-image-file-break" role="separator">ここから ${escapeHtml(fileName||`${panel.title}（提出用PDF）`)}</div>`:'';
   if(!pages.length){
     const target=activeTargetDefinitions().find(item=>targetVolume(item.targetId)===volume);
     const empty=target?.required===false?'<div class="pdf-image-empty">このPDFは0ページのため出力されません</div>':'<div class="empty-row page-empty-drop"><strong>ページはありません</strong><span>サムネイル表示か詳細表示で、ページをここへ移してください。</span></div>';
@@ -5697,7 +5755,7 @@ function pdfImageVolumeContentHtml(panel,pages,visibleIds){
   if(staleCount)notes.push(`<div class="spread-note">原稿が更新されて変換PDFが古いページが ${staleCount}件あります。古い変換PDFで並べているため、頁数は変わる可能性があります。</div>`);
   if(layout.clampedPageIds.length)notes.push(`<div class="spread-note">使用ページ範囲が変換PDFのページ数を超えているページが ${layout.clampedPageIds.length}件あります。存在するページまで並べています。</div>`);
   if(needsPdf)notes.push(`<div class="spread-note pdf-image-blocked"><span>このままでは出力できません：変換PDFの作成が必要なページが ${needsPdf}件あります。</span><button class="btn secondary compact" type="button" data-page-go-source>1. 原稿をそろえる へ</button></div>`);
-  const fresh=ready?.physicalPagesPending&&!layout.unknownPageIds.length&&!layout.stalePageIds.length?'<span class="spread-freshness pending">並びは反映済み・頁数を確認中…</span>':'';
+  const fresh=ready?.physicalPagesPending&&!layout.unknownPageIds.length&&!layout.stalePageIds.length?'<span class="spread-freshness pending">並びは反映済み・頁数を確認中</span>':'';
   const clampedEnds=new Set(layout.clampedPageIds);
   const sheets=layout.sheets.map((entry,i)=>pdfImageSheetHtml(entry,i+1,panel,pageMap.get(entry.pageId),visibleIds.has(entry.pageId),clampedEnds.has(entry.pageId)&&entry.partIndex===entry.partCount)).join('');
   const summary=`${panel.title}（提出用PDF）${layout.approximate?'約 ':''}${layout.pageCount} ページ`;
@@ -5718,6 +5776,7 @@ function syncPdfImagePaneControls(){
     toggle.disabled=!wide;
     toggle.classList.toggle('active',pdfImagePaneEnabled&&wide);
     toggle.setAttribute('aria-pressed',String(pdfImagePaneEnabled&&wide));
+    toggle.textContent=pdfImagePaneEnabled&&wide?'紙面プレビューを隠す':'右側に紙面プレビューを表示';
     toggle.title=wide?'表示中の出力先を、提出用PDFと同じ並びで右側に小さく並べます。並べ替えるとすぐ反映します':'画面が狭いため PDFイメージ表示に切り替えてください';
   }
   const visible=pdfImagePaneVisible(),pane=$('page-pdf-image-pane');
@@ -5774,7 +5833,7 @@ function pdfImagePaneSheetHtml(entry,position,page){
     const allowStale=!pagePreviewAvailable(page)?' data-thumbnail-allow-stale="1"':'';
     const ratio=pdfImagePaperRatios.get(pageThumbnailCacheKey(page,entry.sourcePdfPageNumber));
     const flag=stale?'<span class="pdf-pane-flag">変換PDFが古い</span>':entry.unknown?'<span class="pdf-pane-flag">頁数確認中</span>':'';
-    paper=`<span class="page-thumb-paper pdf-image-paper pdf-pane-paper" aria-hidden="true"${ratio?` style="aspect-ratio:${escapeAttr(ratio)}"`:''}><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(entry.sourcePdfPageNumber)}"${allowStale}></canvas><span class="page-thumb-placeholder">読み込み中</span>${flag}</span>`;
+    paper=`<span class="page-thumb-paper pdf-image-paper pdf-pane-paper" aria-hidden="true"${ratio?` style="aspect-ratio:${escapeAttr(ratio)}"`:''}><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(entry.sourcePdfPageNumber)}"${allowStale}></canvas><span class="page-thumb-placeholder ui-skeleton">読み込み中</span>${flag}</span>`;
   }
   const label=`${entry.laneIndex+1}番目・${displayTitle}${partText}${stale?'、変換PDFが古い':''}${hasPdf?'':error?'、作成エラー':'、PDF未作成'}。クリックで盤面のカードを選択`;
   return `<button type="button" class="pdf-pane-sheet ${stale?'pdf-image-stale':''} ${hasPdf?'':'pdf-pane-missing'}" data-pane-page-id="${escapeAttr(pid)}" data-pane-position="${escapeAttr(position)}" data-source-page="${escapeAttr(hasPdf?entry.sourcePdfPageNumber:0)}" aria-pressed="false" aria-label="${escapeAttr(label)}" title="${escapeAttr(`${displayTitle}${partText}`)}">${paper}<span class="pdf-pane-caption"><b>${escapeHtml(entry.laneIndex+1)}</b>${escapeHtml(`${displayTitle}${partText}`)}</span></button>`;
@@ -5938,7 +5997,7 @@ async function openSpreadMoveDialog(pageIds,options={}){
   const current=assignedPageVolume(getPage(ids[0])),wanted=String(options.target||'');
   const packId=String(activePackRecord()?.packId||activePackId||'');
   spreadMoveReturnFocus=options.returnFocus||document.activeElement;
-  spreadMoveSession={pageIds:ids,target:targets.includes(wanted)?wanted:targets.includes(current)?current:targets[0],position:'end',packId,beforeVolumes:pageLaneVolumesForMove(),baseLayout:activeLayoutFingerprint(packId),plan:null,preview:null,diff:null,error:'',conflict:false,loading:false,saving:false,seq:0,scrolledSeq:0,changedOnly:true,pane:'after'};
+  spreadMoveSession={pageIds:ids,target:targets.includes(wanted)?wanted:targets.includes(current)?current:targets[0],position:'end',packId,beforeVolumes:pageLaneVolumesForMove(),baseLayout:activeLayoutFingerprint(packId),plan:null,preview:null,diff:null,error:'',conflict:false,loading:false,saving:false,seq:0,scrolledSeq:0,changedOnly:true,pane:'after',onSaved:options.onSaved||null};
   $('spread-move-modal')?.classList.remove('hidden');
   renderSpreadMoveDialog();
   requestAnimationFrame(()=>$('spread-move-target')?.focus());
@@ -5977,7 +6036,7 @@ async function reloadSpreadMoveBase(){
   try{await refresh({authoritativeReadiness:true,render:false});}catch{}
   if(spreadMoveSession!==session)return false;
   lastPageBoardRenderSignature='';
-  renderGlobalHeader();renderNavBadges();renderStepBar();renderSummary();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();updateBulkSelectionLabel();
+  renderGlobalHeader();renderNavBadges();renderStepBar();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();updateBulkSelectionLabel();
   session.pageIds=session.pageIds.filter(id=>!!getPage(id));
   if(!session.pageIds.length){closeSpreadMoveDialog();showMessage('warn','移動するページがなくなりました','ほかの画面でページが外されました。ページを選び直してください。');return false;}
   session.beforeVolumes=pageLaneVolumesForMove();session.baseLayout=activeLayoutFingerprint(session.packId);
@@ -5994,12 +6053,12 @@ async function confirmSpreadMove(){
   const plan=session.plan,ids=[...plan.movedIds],target=plan.target;
   const body={packId:session.packId,volumes:plan.volumes};const base=session.preview.layoutFingerprint||session.baseLayout;if(base)body.baseLayout=base;
   session.saving=true;session.error='';pageMutationBusy=true;updateBulkSelectionLabel();renderSpreadMoveDialog();
-  setPageSaveStatus('saving','保存中…');
+  setPageSaveStatus('saving','保存中');
   try{
     const response=await api('/api/v2/items/reorder',{method:'POST',body});
     applyPageMutationResult(response);setPageSaveStatus('saved','保存済み');
     rememberPageLayoutUndo(`${ids.length}ページの移動（位置を指定）`,session.beforeVolumes,plan.volumes);
-    session.saving=false;closeSpreadMoveDialog(false);
+    session.saving=false;closeSpreadMoveDialog(false);session.onSaved?.();
     if(activePageVolume!=='all'&&target!==activePageVolume){activePageVolume=target;pageVolumeAutoPicked=true;try{sessionStorage.setItem('ReportBinderActivePageVolume',activePageVolume);}catch{}}
     selectedPages=new Set(ids);lastPageRangeAnchor=ids[ids.length-1]||'';lastPageBoardRenderSignature='';renderPages();syncPageSelectionUi();
     showMessage('ok','ページの並びを保存しました',`${ids.length}ページを${assignmentVolumeLabel(target)}の${plan.index+1}番目へ移動しました。`,null,[{label:'元に戻す',handler:()=>undoLastPageLayout()},{label:'次へ：提出用PDFをつくる',view:'final'}],8000);
@@ -6031,17 +6090,15 @@ function openSpreadMoveForCard(row){
 }
 function openSpreadMoveFromPreview(){
   const id=String(currentPreviewPageId||'');if(!id)return;
-  closePreview();
-  void openSpreadMoveDialog([id]);
+  // プレビューは開いたまま画面から退避する（style.css の :has()）。取消で元のページへ戻り、保存したら閉じる。
+  void openSpreadMoveDialog([id],{returnFocus:$('preview-move-position'),onSaved:closePreview});
 }
-const SPREAD_DIFF_MARKS={moved:'◆',side:'⇄',shift:'↓',volume:'⇢',uncertain:'？',removed:'×'};
 function spreadMoveBadgeText(info,label){
   if(!info||info.kind==='same')return '';
   const sideText=side=>side==='left'?'左':'右',b=info.before,a=info.after;
-  const turn=b&&a?(info.sideFlipped?`${sideText(b.side)}→${sideText(a.side)}`:info.shifted?`${b.outputPageNumber}→${a.outputPageNumber}`:''):'';
-  const move=`${label(info.fromVolume)}→${label(info.volume)}`;
-  const text=info.kind==='moved'?['移動',info.volumeChanged?move:'',turn].filter(Boolean).join(' '):info.kind==='side'||info.kind==='shift'?turn:info.kind==='volume'||info.kind==='removed'?move:'頁未確定';
-  return `${SPREAD_DIFF_MARKS[info.kind]||''} ${text}`;
+  const turn=b&&a?(info.sideFlipped?`${sideText(b.side)}から${sideText(a.side)}`:info.shifted?`${b.outputPageNumber}から${a.outputPageNumber}頁`:''):'';
+  const move=`${label(info.fromVolume)}から${label(info.volume)}`;
+  return info.kind==='moved'?['移動',info.volumeChanged?move:'',turn].filter(Boolean).join(' '):info.kind==='side'||info.kind==='shift'?turn:info.kind==='volume'||info.kind==='removed'?move:'頁未確定';
 }
 function spreadMoveCellHtml(cell,info,label){
   if(!cell)return '<div class="spread-slot-empty" aria-hidden="true"><span>（空き）</span></div>';
@@ -6049,8 +6106,8 @@ function spreadMoveCellHtml(cell,info,label){
   const pageText=cell.unknown?'頁数未確定':cell.uncertain?'頁未確定':`${cell.outputPageNumber} ${cell.side==='left'?'左':'右'}`;
   const partText=cell.partCount>1?`${cell.partIndex}/${cell.partCount}`:'',badge=spreadMoveBadgeText(info,label);
   const paper=cell.unknown||!pagePreviewAvailable(page)
-    ?`<div class="page-thumb-paper spread-paper spread-paper-unknown" aria-hidden="true"><span class="page-thumb-placeholder">${pagePreviewAvailable(page)?'頁数を確認中':'PDF未作成'}</span></div>`
-    :`<div class="page-thumb-paper spread-paper" aria-hidden="true"><canvas data-page-thumbnail="${escapeAttr(cell.pageId)}" data-thumbnail-page="${escapeAttr(cell.sourcePdfPageNumber)}"></canvas><span class="page-thumb-placeholder">読み込み中</span></div>`;
+    ?`<div class="page-thumb-paper spread-paper spread-paper-unknown" aria-hidden="true"><span class="page-thumb-placeholder ${pagePreviewAvailable(page)?'ui-skeleton':''}">${pagePreviewAvailable(page)?'頁数を確認中':'PDF未作成'}</span></div>`
+    :`<div class="page-thumb-paper spread-paper" aria-hidden="true"><canvas data-page-thumbnail="${escapeAttr(cell.pageId)}" data-thumbnail-page="${escapeAttr(cell.sourcePdfPageNumber)}"></canvas><span class="page-thumb-placeholder ui-skeleton">読み込み中</span></div>`;
   return `<div class="spread-cell spread-diff-cell spread-diff-${escapeAttr(kind)} spread-${cell.position%2===1?'right':'left'}" data-page-id="${escapeAttr(cell.pageId)}" aria-label="${escapeAttr(`${pageText}、${title}${partText?` ${partText}`:''}${badge?`、${badge}`:''}`)}">${paper}<div class="spread-cell-head"><b>${escapeHtml(pageText)}</b></div><div class="spread-cell-name"><strong title="${escapeAttr(title)}">${escapeHtml(title)}</strong>${partText?`<span class="spread-part">${escapeHtml(partText)}</span>`:''}</div>${badge?`<div class="spread-diff-badge">${escapeHtml(badge)}</div>`:''}</div>`;
 }
 function spreadMoveSheetsHtml(layout,diff,volume,side,changedOnly,label){
@@ -6061,7 +6118,7 @@ function spreadMoveSheetsHtml(layout,diff,volume,side,changedOnly,label){
   const infoOf=cell=>cell?diff.flags.get(diff.keyOf(cell)):null;
   let previous=-1;
   return spreads.map(spread=>{
-    const gap=changedOnly&&previous>=0&&spread.index>previous+1?'<div class="spread-move-gap" aria-hidden="true">…</div>':'';previous=spread.index;
+    const gap=changedOnly&&previous>=0&&spread.index>previous+1?'<div class="spread-move-gap">変化のない見開きを省略</div>':'';previous=spread.index;
     const range=[spread.left,spread.right].filter(Boolean).map(cell=>cell.uncertain?'?':String(cell.outputPageNumber));
     return `${gap}<div class="spread-sheet spread-move-sheet" role="group" aria-label="${escapeAttr(`${side==='before'?'移動前':'移動後'} 見開き ${spread.index+1}（${range.join('・')}頁）`)}" data-spread-move-sheet="${escapeAttr(`${side}:${volume}:${spread.index}`)}">${spreadMoveCellHtml(spread.left,infoOf(spread.left),label)}<span class="spread-gutter" aria-hidden="true"></span>${spreadMoveCellHtml(spread.right,infoOf(spread.right),label)}</div>`;
   }).join('');
@@ -6086,9 +6143,9 @@ function renderSpreadMoveDialog(){
   if(summary){
     const result=diff?spreadDiffSummary(diff,label):null;
     summary.className=`spread-move-summary${session.error?' error':result?.alert?' alert':''}`;
-    summary.innerHTML=session.saving?'<strong>保存しています…</strong>'
+    summary.innerHTML=session.saving?'<strong>保存しています</strong>'
       :session.error?`<strong>${escapeHtml(session.error)}</strong>${session.conflict?'<button class="btn secondary compact" type="button" data-spread-move-reload>最新の並びで試算し直す</button>':''}`
-      :session.loading||!result?'<strong>移動後の頁・左右を試算しています…</strong><span>試算が終わるまで確定できません。</span>'
+      :session.loading||!result?'<strong>移動後の頁・左右を試算しています</strong><span>試算が終わるまで確定できません。</span>'
       :`<strong>${escapeHtml(result.text)}</strong>`;
   }
   const accept=$('spread-move-accept');if(accept)accept.disabled=session.saving||session.loading||session.conflict||!session.preview||!diff?.changed;
@@ -6170,7 +6227,7 @@ function pageThumbnailHtml(p,idx,filteredOut=false){
   const isExcel=sourceTypeValue(wb)==='excel',fileText=String(wb?.displayName||wb?.fileName||''),unitText=pageUnitText(wb,p),source=`${fileText} / ${unitText}`;
   const numbering=numberingSelectValue(p),range=pageRangeText(p),displayTitle=p.title||p.sheetName||'ページ',rangeError=storedPageRangeError(p);
   const editorId=`page-thumb-editor-${pid}`;
-  return `<article role="option" aria-selected="${checked}" tabindex="-1" class="page-row page-thumb-card ${filteredOut?'page-filter-hidden':''} ${checked?'selected-row':''} ${highlighted?'new-page-row':''} ${p.status==='render-error'?'error-row':''}" data-page-id="${escapeAttr(pid)}" data-workbook-id="${escapeAttr(p.workbookId||'')}" data-sheet-name="${escapeAttr(p.sheetName||'')}" data-content-pdf="${escapeAttr(p.contentPdf||'')}" aria-label="${escapeAttr(`${idx+1}ページ目 ${displayTitle}${partCount>1?`（全${partCount}枚）`:''}。クリックで選択、Ctrl/Cmdで追加・解除、Shiftで範囲選択。ダブルクリックまたはEnterでプレビュー、F2で設定`)}" title="${escapeAttr(displayTitle)}"><div class="page-thumb-paper" data-page-surface aria-hidden="true"><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(pageFirstSourcePage(p))}"></canvas><span class="page-thumb-placeholder">${hasPdf?'プレビューを読み込み中':'PDF未作成'}</span><span class="page-thumb-seq" data-seq-cell>${idx+1}</span>${partCount>1?`<span class="page-thumb-parts">全${partCount}枚</span>`:''}<span class="page-number-badge" data-number-badge></span></div><div class="page-thumb-copy"><strong title="${escapeAttr(displayTitle)}">${escapeHtml(displayTitle)}</strong>${isExcel?`<span class="page-thumb-sheet" title="${escapeAttr(unitText)}">${escapeHtml(unitText)}</span>`:''}<span title="${escapeAttr(source)}">${escapeHtml(isExcel?fileText:source)}</span>${rangeError?`<div class="page-warning">${escapeHtml(rangeError)}</div>`:''}${warnings.length?`<div class="page-warning">${warnings.map(escapeHtml).join('<br>')}</div>`:''}</div><div class="page-thumb-meta"><span>${!hasPdf?pdfStatusForPage(p):''}</span><span class="page-thumb-settings-summary">${hasPdf?`<button tabindex="-1" class="btn ghost compact page-thumb-preview" type="button" data-preview-page="${escapeAttr(pid)}">プレビュー</button>`:''}<button tabindex="-1" class="btn ghost compact page-thumb-edit" type="button" data-thumb-edit aria-label="${escapeAttr(`${displayTitle}の設定を編集`)}" aria-controls="${escapeAttr(editorId)}" aria-expanded="false">${iconUse('i-edit')}設定</button></span></div><div id="${escapeAttr(editorId)}" class="page-thumb-editor" data-thumb-editor hidden><label>ページ名<input data-thumb-page-title value="${escapeAttr(p.title||'')}" data-original-value="${escapeAttr(p.title||'')}"></label>${isExcel&&String(p.sheetName||'').trim()&&String(p.sheetName)!==String(p.title||'')?`<button class="btn ghost compact page-thumb-use-sheet" type="button" data-thumb-use-sheet="${escapeAttr(p.sheetName)}">シート名をページ名にする</button>`:''}<details class="page-thumb-range" ${range||partCount>1||rangeError?'open':''}><summary>複数ページの原稿から一部だけ使う場合</summary><label>使うページの範囲<input data-thumb-page-range value="${escapeAttr(range)}" data-original-value="${escapeAttr(range)}" placeholder="すべて（例: 2-5）"${rangeError?' aria-invalid="true"':''}></label>${pageRangeErrorHtml(rangeError)}</details><label>ページ番号<select data-thumb-page-numbering data-original-value="${escapeAttr(numbering)}"><option value="auto" ${numbering==='auto'?'selected':''}>自動</option><option value="none" ${numbering==='none'?'selected':''}>表示なし</option><option value="visible" ${numbering==='visible'?'selected':''}>表示</option></select></label><div class="page-thumb-editor-actions"><button class="btn ghost compact" type="button" data-thumb-cancel>取消</button><button class="btn secondary compact" type="button" data-thumb-save>保存</button></div></div></article>`;
+  return `<article role="option" aria-selected="${checked}" tabindex="-1" class="page-row page-thumb-card ${filteredOut?'page-filter-hidden':''} ${checked?'selected-row':''} ${highlighted?'new-page-row':''} ${p.status==='render-error'?'error-row':''}" data-page-id="${escapeAttr(pid)}" data-workbook-id="${escapeAttr(p.workbookId||'')}" data-sheet-name="${escapeAttr(p.sheetName||'')}" data-content-pdf="${escapeAttr(p.contentPdf||'')}" aria-label="${escapeAttr(`${idx+1}ページ目 ${displayTitle}${partCount>1?`（全${partCount}枚）`:''}。クリックで選択、Ctrl/Cmdで追加・解除、Shiftで範囲選択。ダブルクリックまたはEnterでプレビュー、F2で設定`)}" title="${escapeAttr(displayTitle)}"><div class="page-thumb-paper" data-page-surface aria-hidden="true"><canvas data-page-thumbnail="${escapeAttr(pid)}" data-thumbnail-page="${escapeAttr(pageFirstSourcePage(p))}"></canvas><span class="page-thumb-placeholder ${hasPdf?'ui-skeleton':''}">${hasPdf?'プレビューを読み込み中':'PDF未作成'}</span><span class="page-number-badge" data-number-badge></span></div><div class="page-thumb-copy"><div class="page-thumb-order"><span class="page-thumb-seq" data-seq-cell>${idx+1}</span>${partCount>1?`<span class="page-thumb-parts">全${partCount}枚</span>`:''}</div><strong title="${escapeAttr(displayTitle)}">${escapeHtml(displayTitle)}</strong>${isExcel?`<span class="page-thumb-sheet" title="${escapeAttr(unitText)}">${escapeHtml(unitText)}</span>`:''}<span title="${escapeAttr(source)}">${escapeHtml(isExcel?fileText:source)}</span>${rangeError?`<div class="page-warning page-range-warning">${badge('範囲エラー','danger')}<span>${escapeHtml(rangeError)}</span></div>`:''}${warnings.length?`<div class="page-warning">${warnings.map(escapeHtml).join('<br>')}</div>`:''}</div><div class="page-thumb-meta"><span>${!hasPdf?pdfStatusForPage(p):''}</span><span class="page-thumb-settings-summary">${hasPdf?`<button tabindex="-1" class="btn ghost compact page-thumb-preview" type="button" data-preview-page="${escapeAttr(pid)}">プレビュー</button>`:''}<button tabindex="-1" class="btn ghost compact page-thumb-edit" type="button" data-thumb-edit aria-label="${escapeAttr(`${displayTitle}の設定を編集`)}" aria-controls="${escapeAttr(editorId)}" aria-expanded="false">設定</button></span></div><div id="${escapeAttr(editorId)}" class="page-thumb-editor" data-thumb-editor hidden><label>ページ名<input data-thumb-page-title value="${escapeAttr(p.title||'')}" data-original-value="${escapeAttr(p.title||'')}"></label>${isExcel&&String(p.sheetName||'').trim()&&String(p.sheetName)!==String(p.title||'')?`<button class="btn ghost compact page-thumb-use-sheet" type="button" data-thumb-use-sheet="${escapeAttr(p.sheetName)}">シート名をページ名にする</button>`:''}<details class="page-thumb-range" ${range||partCount>1||rangeError?'open':''}><summary>複数ページの原稿から一部だけ使う場合</summary><label>使うページの範囲<input data-thumb-page-range value="${escapeAttr(range)}" data-original-value="${escapeAttr(range)}" placeholder="すべて（例: 2-5）"${rangeError?' aria-invalid="true"':''}></label>${pageRangeErrorHtml(rangeError)}</details><label>ページ番号<select data-thumb-page-numbering data-original-value="${escapeAttr(numbering)}"><option value="auto" ${numbering==='auto'?'selected':''}>自動</option><option value="none" ${numbering==='none'?'selected':''}>表示なし</option><option value="visible" ${numbering==='visible'?'selected':''}>表示</option></select></label><div class="page-thumb-editor-actions"><button class="btn ghost compact" type="button" data-thumb-cancel>取消</button><button class="btn secondary compact" type="button" data-thumb-save>保存</button></div></div></article>`;
 }
 
 // pageNumber は変換PDF内のページ番号（physicalPages の sourcePdfPageNumber）。見開きでは
@@ -6184,7 +6241,7 @@ function acquirePageDocument(page){
   let entry=pageDocumentCache.get(key);
   if(!entry){
     const created={promise:null,refs:0,lastUsed:0,detached:false};
-    created.promise=(async()=>{const lib=await ensureDiffPdfJs();return await lib.getDocument({url:apiUrl('/api/file',{pageId:resolvedPageId(page),workbookId:page?.workbookId||'',sheetName:page?.sheetName||''}),httpHeaders:{'X-ReportBinder-Token':token,'Accept':'application/pdf'},disableRange:false,disableStream:false}).promise;})();
+    created.promise=(async()=>{const lib=await ensureDiffPdfJs();return await lib.getDocument({url:apiUrl('/api/file',{pageId:resolvedPageId(page),workbookId:page?.workbookId||'',sheetName:page?.sheetName||''}),httpHeaders:{'X-ReportBinder-Token':token,'Accept':'application/pdf'},disableRange:false,disableStream:false,...lib.fontOptions}).promise;})();
     created.promise.catch(()=>{created.detached=true;if(pageDocumentCache.get(key)===created)pageDocumentCache.delete(key);});
     pageDocumentCache.set(key,created);entry=created;
   }
@@ -6227,7 +6284,7 @@ async function buildPageThumbnail(page,pageNumber=1){
   pageThumbnailCache.set(key,promise);while(pageThumbnailCache.size>PAGE_THUMBNAIL_CACHE_LIMIT)pageThumbnailCache.delete(pageThumbnailCache.keys().next().value);try{return await promise;}catch(error){pageThumbnailCache.delete(key);throw error;}
 }
 function pumpPageThumbnailQueue(){
-  while(pageThumbnailRenderActive<PAGE_THUMBNAIL_RENDER_LIMIT&&pageThumbnailRenderQueue.length){const canvas=pageThumbnailRenderQueue.shift();if(!canvas?.isConnected||canvas.dataset.thumbnailState==='loading'||canvas.closest('.page-filter-hidden'))continue;const page=getPage(canvas.dataset.pageThumbnail);if(!page||!(pagePreviewAvailable(page)||(canvas.dataset.thumbnailAllowStale&&page.contentPdf)))continue;canvas.dataset.thumbnailState='loading';pageThumbnailRenderActive++;const pageNumber=Number(canvas.dataset.thumbnailPage)||1,countBefore=pdfImageObservedPageCounts.get(resolvedPageId(page));buildPageThumbnail(page,pageNumber).then(source=>{if(pdfImageObservedPageCounts.get(resolvedPageId(page))!==countBefore){schedulePdfImageCountRefresh();schedulePdfImagePaneRefresh();}if(!canvas.isConnected)return;canvas.width=source.width;canvas.height=source.height;canvas.getContext('2d',{alpha:false}).drawImage(source,0,0);canvas.dataset.thumbnailState='ready';const paper=canvas.closest('.pdf-image-paper');if(paper){const ratio=`${source.width} / ${source.height}`;paper.style.aspectRatio=ratio;rememberPdfImagePaperRatio(pageThumbnailCacheKey(page,pageNumber),ratio);}const placeholder=canvas.parentElement?.querySelector('.page-thumb-placeholder');if(placeholder)placeholder.classList.add('hidden');}).catch(()=>{if(!canvas.isConnected)return;canvas.dataset.thumbnailState='error';const placeholder=canvas.parentElement?.querySelector('.page-thumb-placeholder');if(placeholder)placeholder.textContent='プレビューできません';}).finally(()=>{pageThumbnailRenderActive--;pumpPageThumbnailQueue();});}
+  while(pageThumbnailRenderActive<PAGE_THUMBNAIL_RENDER_LIMIT&&pageThumbnailRenderQueue.length){const canvas=pageThumbnailRenderQueue.shift();if(!canvas?.isConnected||canvas.dataset.thumbnailState==='loading'||canvas.closest('.page-filter-hidden'))continue;const page=getPage(canvas.dataset.pageThumbnail);if(!page||!(pagePreviewAvailable(page)||(canvas.dataset.thumbnailAllowStale&&page.contentPdf)))continue;canvas.dataset.thumbnailState='loading';pageThumbnailRenderActive++;const pageNumber=Number(canvas.dataset.thumbnailPage)||1,countBefore=pdfImageObservedPageCounts.get(resolvedPageId(page));buildPageThumbnail(page,pageNumber).then(source=>{if(pdfImageObservedPageCounts.get(resolvedPageId(page))!==countBefore){schedulePdfImageCountRefresh();schedulePdfImagePaneRefresh();}if(!canvas.isConnected)return;canvas.width=source.width;canvas.height=source.height;canvas.getContext('2d',{alpha:false}).drawImage(source,0,0);canvas.dataset.thumbnailState='ready';const paper=canvas.closest('.pdf-image-paper');if(paper){const ratio=`${source.width} / ${source.height}`;paper.style.aspectRatio=ratio;rememberPdfImagePaperRatio(pageThumbnailCacheKey(page,pageNumber),ratio);}const placeholder=canvas.parentElement?.querySelector('.page-thumb-placeholder');if(placeholder)placeholder.classList.add('hidden');}).catch(()=>{if(!canvas.isConnected)return;canvas.dataset.thumbnailState='error';const placeholder=canvas.parentElement?.querySelector('.page-thumb-placeholder');if(placeholder){placeholder.classList.remove('ui-skeleton');placeholder.textContent='プレビューできません';}}).finally(()=>{pageThumbnailRenderActive--;pumpPageThumbnailQueue();});}
 }
 function queuePageThumbnail(canvas){if(!canvas||canvas.dataset.thumbnailState||pageThumbnailRenderQueue.includes(canvas))return;pageThumbnailRenderQueue.push(canvas);pumpPageThumbnailQueue();}
 function dequeuePageThumbnail(canvas){const index=pageThumbnailRenderQueue.indexOf(canvas);if(index>=0)pageThumbnailRenderQueue.splice(index,1);}
@@ -6916,7 +6973,7 @@ function applyPageMutationResult(payload){
   // 左ナビのバッジだけを更新し、上のステップ表示を置き去りにしていた。全ページを
   // 出力先へ移しても「!」のまま、全ページを未振り分けへ戻しても「✓」のままになり、
   // 画面を読み込み直すまで直らない。判断の材料がそこにあるので、同時に更新する。
-  renderGlobalHeader();renderNavBadges();renderStepBar();renderSummary();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();if(isModalOpen())syncPreviewOrganizerControls();
+  renderGlobalHeader();renderNavBadges();renderStepBar();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();if(isModalOpen())syncPreviewOrganizerControls();
   if(!serverIncludedReadiness)void reloadFinalReadinessAfterPageMutation();
 }
 
@@ -6932,7 +6989,7 @@ function scheduleBoardSave(undo=null) {
   // possible 409 refresh) finishes.  Disable every other layout mutation so a
   // bulk move, collect, or Undo cannot race with the same baseLayout token.
   boardSaveMutationBusy=true;pageMutationBusy=true;updateBulkSelectionLabel();
-  setPageSaveStatus('saving','保存中…');
+  setPageSaveStatus('saving','保存中');
   boardSaveRevision+=1;
   const afterVolumes=clonePageVolumes(undo?.afterVolumes||collectBoardVolumes());pendingBoardSaveVolumes=afterVolumes;
   renderPageOverview({volumes:afterVolumes});
@@ -6956,7 +7013,7 @@ async function handlePageLayoutConflict(rejectedVolumes,requestRevision){
   try{await refresh({authoritativeReadiness:true,render:false});}catch{}
   if(requestRevision!==boardSaveRevision)return;
   selectedPages.clear();lastPageRangeAnchor='';lastPageBoardRenderSignature='';
-  renderGlobalHeader();renderNavBadges();renderStepBar();renderSummary();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();
+  renderGlobalHeader();renderNavBadges();renderStepBar();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();
   updateBulkSelectionLabel();
   setPageSaveStatus('error','別画面の変更を反映');
   showMessage('warn','ページの並びが別の画面で変更されました',
@@ -7045,7 +7102,7 @@ async function checkedPageRangeProblem(range,page){
   try{return pageRangeProblem(range,await pageSourcePdfCount(page));}finally{pageSettingsSavesPending-=1;}
 }
 function enqueuePageSettingsSave(save){
-  pageSettingsSavesPending+=1;setPageSaveStatus('saving','保存中…');
+  pageSettingsSavesPending+=1;setPageSaveStatus('saving','保存中');
   const run=async()=>{
     try{
       const deadline=Date.now()+120000;
@@ -7053,7 +7110,7 @@ function enqueuePageSettingsSave(save){
         if(Date.now()>deadline){setPageSaveStatus('error','保存できません');showMessage('warn','ページの設定を保存していません','ほかの保存が終わりませんでした。少し待ってから、もう一度入力してください。');return false;}
         await sleep(50);
       }
-      pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中…');
+      pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中');
       try{return await save();}
       finally{pageMutationBusy=false;updateBulkSelectionLabel();renderPageOverview();}
     }finally{pageSettingsSavesPending-=1;}
@@ -7074,7 +7131,7 @@ async function handlePageSettingsConflict(){
   // 保存しなかった値を盤面に残すと、読み直した最新の内容と見分けられない。
   document.querySelectorAll('#page-board .page-row').forEach(row=>{row.querySelectorAll(PAGE_EDITOR_FIELDS).forEach(markPageEditorFieldClean);if(row.classList.contains('editing'))setPageThumbnailEditor(row,false);});
   lastPageBoardRenderSignature='';
-  renderGlobalHeader();renderNavBadges();renderStepBar();renderSummary();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();
+  renderGlobalHeader();renderNavBadges();renderStepBar();renderDashboardOverview();renderFinalOverview();renderPages();renderPageOverview();renderVolumeLinks();
   setPageSaveStatus('error','別画面の変更を反映');
   showMessage('warn','ページの並びが別の画面で変更されました',
     'この変更は保存していません。最新の状態を読み込み直したので、内容を確認してからもう一度操作してください。',
@@ -7137,7 +7194,7 @@ async function collectNumericSheets(btn=null){
     confirmLabel:'まとめる'
   });
   if(!accepted)return;
-  pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中…');
+  pageMutationBusy=true;updateBulkSelectionLabel();setPageSaveStatus('saving','保存中');
   await runBusy(btn||$('collect-numeric-sheets-btn'),async()=>{
     try{
       // Keep the proposal and its optimistic-lock token from the same state.
@@ -7173,7 +7230,7 @@ async function sortPagesByNumericSheet(btn=null) {
       showMessage('ok','すでに半角数字順です','各レーンの半角数字シートは数字順に並んでいます。');
       return;
     }
-    setPageSaveStatus('saving','保存中…');
+    setPageSaveStatus('saving','保存中');
     await runBusy(btn||$('sort-by-sheet-btn'),async()=>{
       try{
         const response=await api('/api/pages/sort-by-numeric-sheet',{method:'POST',body:pageApiBody({volumes:[...activeTargetVolumes(),'none']})});
@@ -7229,7 +7286,7 @@ async function moveCurrentPreviewPageToVolume(volume,btn,position=null){
   if(!(await waitForQueuedPageLayoutMutation()))return;
   const page=getPage(currentPreviewPageId);
   if(!page||assignedPageVolume(page)===target)return;
-  setPageSaveStatus('saving','保存中…');
+  setPageSaveStatus('saving','保存中');
   await runBusy(btn,async()=>{
     if(!(await waitForQueuedPageLayoutMutation()))return;
     const current=getPage(currentPreviewPageId);if(!current||assignedPageVolume(current)===target)return;
@@ -7261,7 +7318,7 @@ async function previewPage(pageId, fallback={}, options={}) {
   $('preview-open-new').href=previewUrl;
   // PDFイメージの紙からは、そのページを開く（内蔵ビューアが #page に対応していれば効く）。
   const sourcePage=Math.floor(Number(options.sourcePage)||0);
-  $('pdf-frame').src=`${previewUrl}#${sourcePage>1?`page=${sourcePage}&`:''}toolbar=1&navpanes=0`;
+  $('pdf-frame').src=`${previewUrl}#${sourcePage>1?`page=${sourcePage}&`:''}toolbar=0&navpanes=0`;
   previewOrganizerMode=!!page&&activeView==='pages';currentPreviewPageId=previewOrganizerMode?pid:'';syncPreviewOrganizerControls();
   $('preview-modal').classList.remove('hidden');
   if(!wasOpen)$('preview-close').focus();
@@ -7434,16 +7491,27 @@ async function restorePreviousSubmissionFolder(previousFolder) {
     showMessage('danger','前のフォルダーに戻せません',userFriendlyError(e.message),e.detail||e.stack||e.message);
   }
 }
+function setSubmissionPathError(text){
+  const box=$('submissionDir-error'),input=$('submissionDir');if(!box||!input)return;
+  box.textContent=text;box.hidden=!text;
+  if(text){input.setAttribute('aria-invalid','true');input.closest('details')?.setAttribute('open','');input.focus();}else input.removeAttribute('aria-invalid');
+}
 async function savePaths(btn) {
   const submissionDir = pathElementValue('submissionDir').trim();
   if (!submissionDir) {
-    showMessage('warn', '資料フォルダーの場所を入力してください', '場所を入力するか、「資料フォルダーを選んで始める」（設定済みなら「フォルダーを変更」）で選んでください。');
-    $('submissionDir')?.focus();
+    setSubmissionPathError('資料フォルダーの場所を入力してください。');
     return;
   }
   const body = { submissionDir, dataDir: pathElementValue('dataDir'), outputDir: pathElementValue('outputDir') };
   await runBusy(btn, async () => {
-    await api('/api/paths', {method:'POST', body});
+    try{await api('/api/paths', {method:'POST', body});}
+    catch(error){
+      // 入力した場所の間違いは、入力欄の直下だけに出す。通信断は全体のエラーとして扱う。
+      if(!Number(error?.status||0))throw error;
+      hideMessage();
+      setSubmissionPathError(splitTechnicalDetail(userFriendlyError(error.message)).main);return;
+    }
+    setSubmissionPathError('');
     seenFileScope='';selectedFiles.clear();selectedWorkbooks.clear();selectedPages.clear();packAdminPacks=[];
     await refresh();
     await loadFiles(null);
@@ -7769,7 +7837,7 @@ async function runBusy(btn, fn, showProcessing=true) {
   const btnId=btn?.id||'';
   const hadFocus=!!btn&&document.activeElement===btn;
   if(btn){btn.disabled=true;btn.classList.add('busy');btn.setAttribute('aria-busy','true');}
-  if(showProcessing)showMessage('','処理中です','完了すると画面が更新されます。',null,[],0);
+  if(showProcessing)showMessage('working','処理中です','完了すると画面が更新されます。',null,[],0);
   // ほぼ全ての操作の失敗がここに落ちる。以前はボタンが1つも無く、
   // 「押してはいけないものを押したのか」と考えて手が止まっていた。
   // 少なくとも「もう一度試す」と、原因を調べる入口は常に出す。
@@ -7780,6 +7848,7 @@ async function runBusy(btn, fn, showProcessing=true) {
     showMessage('danger','処理できませんでした',userFriendlyError(e.message),e.detail||e.stack||e.message,actions,0);
   }
   finally{
+    if($('notice')?.classList.contains('working'))hideMessage();
     const back=(btnId&&$(btnId))||btn;
     if(back){back.disabled=false;back.classList.remove('busy');back.removeAttribute('aria-busy');}
     if(hadFocus&&back&&back.isConnected&&document.activeElement===document.body)back.focus({preventScroll:true});
@@ -7857,7 +7926,7 @@ const packMenu=$('pack-menu');if(packMenu)packMenu.addEventListener('click',hand
 bind('pack-editor-cancel','click',()=>closePackEditor());bind('pack-editor-template','change',updatePackTemplateDescription);const packEditorForm=$('pack-editor-form');if(packEditorForm)packEditorForm.addEventListener('submit',event=>{event.preventDefault();void submitPackEditor($('pack-editor-save'));});const packEditorModal=$('pack-editor-modal');if(packEditorModal)packEditorModal.addEventListener('click',event=>{if(event.target===packEditorModal)closePackEditor();});
 bind('template-manager-cancel','click',()=>closeTemplateManager());bind('template-manager-select','change',populateTemplateManager);bind('template-add-requirement','click',()=>renderTemplateRequirements([...collectTemplateRequirements(),newTemplateRequirement()],false));bind('template-manager-delete','click',()=>deleteManagedTemplate($('template-manager-delete')));bind('template-manager-duplicate','click',()=>duplicateManagedTemplate($('template-manager-duplicate')));bind('template-manager-export','click',exportManagedTemplate);bind('template-manager-import','click',()=>$('template-manager-import-file')?.click());bind('template-manager-import-file','change',event=>importManagedTemplateFile(event.target.files?.[0],event.target));const templateManagerForm=$('template-manager-form');if(templateManagerForm)templateManagerForm.addEventListener('submit',event=>{event.preventDefault();void submitTemplateManager($('template-manager-save'));});const templateManagerModal=$('template-manager-modal');if(templateManagerModal)templateManagerModal.addEventListener('click',event=>{if(event.target===templateManagerModal)closeTemplateManager();});
 document.addEventListener('click',event=>{if(!$('pack-menu')?.classList.contains('hidden')&&!event.target.closest('.pack-select-wrap'))closePackMenu();if(!$('app-menu-popover')?.classList.contains('hidden')&&!event.target.closest('.app-menu-wrap'))closeAppMenu();});
-bind('use-submission-path-btn','click',()=>savePaths($('use-submission-path-btn')));bind('submissionDir','keydown',event=>{if(event.key==='Enter'){event.preventDefault();savePaths($('use-submission-path-btn'));}});
+bind('use-submission-path-btn','click',()=>savePaths($('use-submission-path-btn')));bind('submissionDir','input',()=>setSubmissionPathError(''));bind('submissionDir','keydown',event=>{if(event.key==='Enter'){event.preventDefault();savePaths($('use-submission-path-btn'));}});
 bind('clear-selected-files-btn','click',clearVisibleFilesSelection);bind('clear-selected-workbooks-btn','click',clearWorkbookSelection);bind('select-all-visible-pages-btn','click',selectAllActivePages);bind('clear-selected-pages-btn','click',clearActivePageSelection);
 bind('page-view-thumbnail-btn','click',()=>setPageBoardView('thumbnail'));bind('page-view-detail-btn','click',()=>setPageBoardView('detail'));bind('page-view-spread-btn','click',()=>setPageBoardView('spread'));bind('page-view-pdf-btn','click',()=>setPageBoardView('pdf'));
 // 横パネル: トグルは sessionStorage に保存する。狭い画面（1100px 未満）では出さず、広がれば戻す。
@@ -7962,9 +8031,15 @@ const beforeDiffViewport=$('diff-before-viewport'),afterDiffViewport=$('diff-aft
 beforeDiffViewport?.addEventListener('scroll',()=>syncDiffScroll(beforeDiffViewport,afterDiffViewport),{passive:true});
 afterDiffViewport?.addEventListener('scroll',()=>syncDiffScroll(afterDiffViewport,beforeDiffViewport),{passive:true});
 window.addEventListener('resize',()=>{if(isDiffModalOpen())updateDiffStageScale();});
+// 行のどこを押しても、その行の主操作を1回だけ動かす。行内のボタンや入力はそれぞれの動作のままにする。
+document.addEventListener('click',event=>{
+  const row=event.target.closest?.('[data-row-click]');
+  if(!row||event.target.closest('button,a,input,select,textarea,label,summary')||String(window.getSelection?.()||''))return;
+  const action=row.querySelector(row.dataset.rowClick);if(action&&!action.disabled)action.click();
+});
 window.addEventListener('keydown',e=>{
   const shortcutKey=String(e.key||'').toLowerCase(),editableTarget=e.target.matches('input,select,textarea,[contenteditable="true"]');
-  if(isDiffModalOpen()&&!editableTarget&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&shortcutKey==='r'){e.preventDefault();void toggleDiffSheetReviewed();return;}
+  if(isDiffModalOpen()&&!isConfirmModalOpen()&&!editableTarget&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&shortcutKey==='r'){e.preventDefault();void toggleDiffSheetReviewed();return;}
   if(activeView==='pages'&&!isAnyModalOpen()&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!editableTarget&&shortcutKey==='a'){e.preventDefault();selectAllActivePages();return;}
   if(activeView==='pages'&&!isAnyModalOpen()&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!editableTarget){const wantsUndo=shortcutKey==='z'&&!e.shiftKey,wantsRedo=(shortcutKey==='z'&&e.shiftKey)||(shortcutKey==='y'&&!e.shiftKey),available=wantsUndo?(pageLayoutUndoStack.length>0||!!pendingPageLayoutUndo):(wantsRedo&&pageLayoutRedoStack.length>0);if(available){e.preventDefault();void(wantsUndo?undoLastPageLayout():redoLastPageLayout());return;}}
   if(e.key==='Escape'){
@@ -7975,7 +8050,7 @@ window.addEventListener('keydown',e=>{
     if(isConfirmModalOpen())closeConfirmModal(false);else if(isRelinkOpen()){closeRelinkDialog();closeRelinkBulkDialog();}else if(isSpreadMoveOpen())closeSpreadMoveDialog();else if(isPageLayoutRevisionsOpen())closePageLayoutRevisions();else if(isTemplateManagerOpen())closeTemplateManager();else if(isPackEditorOpen())closePackEditor();else if(isDiffModalOpen())closeDiffDetail();else if(isPackChangeOpen())closePackChanges();else if(isModalOpen())closePreview();else if(!$('app-menu-popover')?.classList.contains('hidden'))closeAppMenu(true);else if(!$('pack-menu')?.classList.contains('hidden'))closePackMenu(true);else if(activeView==='pages'&&selectedPages.size)clearActivePageSelection();
     return;
   }
-  if(isModalOpen()&&!isDiffModalOpen()&&previewOrganizerMode&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.target.matches('input,select,textarea')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();void navigatePreviewPage(e.key==='ArrowLeft'?-1:1);return;}
+  if(isModalOpen()&&!isDiffModalOpen()&&!isSpreadMoveOpen()&&!isConfirmModalOpen()&&previewOrganizerMode&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.target.matches('input,select,textarea')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();void navigatePreviewPage(e.key==='ArrowLeft'?-1:1);return;}
   if(e.key!=='Tab')return;
   const modal=isConfirmModalOpen()?$('confirm-modal'):isRelinkOpen()?($('relink-modal')?.classList.contains('hidden')?$('relink-bulk-modal'):$('relink-modal')):isSpreadMoveOpen()?$('spread-move-modal'):(isPageLayoutRevisionsOpen()?$('page-layout-revisions-modal'):(isTemplateManagerOpen()?$('template-manager-modal'):(isPackEditorOpen()?$('pack-editor-modal'):(isDiffModalOpen()?$('diff-modal'):(isPackChangeOpen()?$('pack-change-modal'):(isModalOpen()?$('preview-modal'):null))))));
   // The pack switcher and the app menu are NOT trapped: they have no scrim and a
@@ -8122,7 +8197,7 @@ async function loadHistoryTimeline(){
   if(!state?.inputHistoryEnabled){box.innerHTML='<div class="caption">変更履歴の記録がオフになっているため、更新前後の比較は利用できません。比較を使うには、情報システム担当者に変更履歴の有効化を依頼してください。</div>';return;}
   try{
     const r=await api('/api/history/timeline?limit=50');
-    const events=asArray(r.events);
+    const events=asArray(r.events).filter(e=>e&&e.eventType);
     if(!events.length){box.innerHTML='<div class="caption">履歴はまだありません。</div>';return;}
     const label={'input.snapshot.created':'提出Excelの変更を検知','input.snapshot.deduplicated':'同じ内容を再検知','input.source.removed':'保存期限により現物を削除','render.started':'PDF作成を開始','render.completed':'PDF作成が完了','render.failed':'PDF作成に失敗','compare.completed':'変更を判定','layout.changed':'ページの並びを変更','layout.restored':'ページの並びを復元','final.built':'提出用PDFを出力','final.build.failed':'提出用PDFの出力に失敗','final.archive.created':'提出用PDFを保存','final.published':'提出用PDFを共有発行','auto.detected':'自動処理が変更を検知','auto.deferred':'自動処理を保留','history.cleanup':'履歴を整理'};
     box.innerHTML=events.map(e=>{
@@ -8150,15 +8225,18 @@ async function loadLayoutSnapshots(){
   const box=$('page-layout-revisions-list');
   if(!box)return;
   if(!state?.inputHistoryEnabled){box.innerHTML='<div class="caption">変更履歴の記録がオフになっているため、更新前後の比較は利用できません。比較を使うには、情報システム担当者に変更履歴の有効化を依頼してください。</div>';return;}
-  box.innerHTML='<div class="empty-state">保存履歴を読み込んでいます。</div>';
+  box.innerHTML=skeletonHtml('保存履歴を読み込んでいます。');
   try{
     const custom=!activePackIsBuiltIn();
     const r=await api(custom?`/api/v2/layout/snapshots?packId=${encodeURIComponent(activePackId)}`:`/api/layout/snapshots?category=${encodeURIComponent(activePreset)}`);
-    const list=asArray(r.snapshots);
+    const list=asArray(r.snapshots).filter(x=>x&&x.snapshotId);
     if(!list.length){box.innerHTML='<div class="empty-state">保存履歴はまだありません。ページを移動・並べ替え・設定変更すると、その直前の構成を自動保存します。</div>';return;}
     const reasonLabel={reorder:'ページの移動・並べ替え','sort-by-sheet':'半角数字順に並べ直す','sort-by-numeric-sheet':'半角数字順に並べ直す','page-update':'ページ設定の変更','volume-change':'出力先の変更',numbering:'ページ番号の変更',enabled:'出力対象の変更',restore:'復元',
-      'pre-restore':'復元の直前'};
-    box.innerHTML=list.map(x=>`<div class="page-layout-revision"><div><strong>${escapeHtml(reasonLabel[String(x.reason||'')]||String(x.reason||'ページの並びの変更'))}</strong><span>${escapeHtml(formatDateTime(x.createdAt))}・${Number(x.pageCount||0)}ページ</span></div><button class="btn secondary compact" type="button" data-restore-layout="${escapeAttr(x.snapshotId)}">この構成に戻す</button></div>`).join('');
+      'pre-restore':'復元の直前','sheet-selection-cleanup':'除外シートの整理','source-relinked':'元ファイルの再指定','source-sheets-changed':'シート構成の更新',
+      'pre-unregister':'登録解除の直前','sheet-selection':'取り込むシートの変更','assign-unassigned':'未振り分けページの割り当て'};
+    // 辞書に無い内部コードは、そのまま見せない。
+    const reasonText=value=>{const reason=String(value||'');return reasonLabel[reason]||(!reason?'ページの並びの変更':/^[a-z0-9_-]+$/i.test(reason)?'自動保存':reason);};
+    box.innerHTML=list.map(x=>`<div class="page-layout-revision" data-row-click="[data-restore-layout]"><div><strong>${escapeHtml(reasonText(x.reason))}</strong><span>${escapeHtml(formatDateTime(x.createdAt))}・${Number(x.pageCount||0)}ページ</span></div><button class="btn secondary compact" type="button" data-restore-layout="${escapeAttr(x.snapshotId)}">この構成に戻す</button></div>`).join('');
     box.querySelectorAll('[data-restore-layout]').forEach(b=>b.addEventListener('click',()=>previewLayoutRestore(b.getAttribute('data-restore-layout'),b)));
   }catch(e){box.innerHTML=`<div class="empty-state">履歴を読み込めません：${escapeHtml(userFriendlyError(e.message))}</div>`;}
 }
@@ -8173,16 +8251,16 @@ async function previewLayoutRestore(snapshotId, btn){
     const custom=!activePackIsBuiltIn(),body=custom?{packId:activePackId,snapshotId}:{category:activePreset,snapshotId};
     const r=await api(custom?'/api/v2/layout/restore/preview':'/api/layout/restore/preview',{method:'POST',body});
     const p=r.preview||{};
-    const volumeLines=asArray(p.volumeChanges).slice(0,10).map(v=>`・${v.title||v.pageId}：${volumeLabel(v.from)} → ${volumeLabel(v.to)}`).join('\n');
+    const volumeLines=asArray(p.volumeChanges).slice(0,10).map(v=>`・${v.title||v.pageId}：${volumeLabel(v.from)}から${volumeLabel(v.to)}`).join('\n');
       const detail=[`適用されるページ：${Number(p.appliedPageCount||0)}`,
       `過去にだけ存在するページ：${asArray(p.pastOnlyPageIds).length}（適用しません）`,
       `現在にだけ存在するページ：${asArray(p.currentOnlyPageIds).length}（そのまま残ります）`,
       volumeLines?`\n出力先の変更：\n${volumeLines}`:'',
       '','復元後、提出用PDFの再出力が必要になります。'].filter(Boolean).join('\n');
-    closePageLayoutRevisions(false);
     const accepted=await confirmAction({title:'このページの並びに戻しますか？',message:`${formatDateTime(p.createdAt)} の構成を適用します。`,detail,confirmLabel:'この構成に戻す'});
-    if(!accepted){openPageLayoutRevisions($('page-layout-revisions-btn'));return;}
-    restoreStarted=true;setPageSaveStatus('saving','保存中…');
+    if(!accepted){if(btn){btn.disabled=false;btn.focus();}return;}
+    closePageLayoutRevisions(false);
+    restoreStarted=true;setPageSaveStatus('saving','保存中');
     const res=await api(custom?'/api/v2/layout/restore':'/api/layout/restore',{method:'POST',body});
     clearPageLayoutHistory();
     // V2 restore returns an atomic state snapshot.  Apply it before the
@@ -8195,7 +8273,7 @@ async function previewLayoutRestore(snapshotId, btn){
     $('page-layout-revisions-btn')?.focus();
     showMessage('ok','ページの並びを復元しました',`${Number(res.result?.appliedPageCount||0)}ページに適用しました。取り消す場合は保存履歴の「復元の直前」から戻せます。`,null,
                 [{label:'提出用PDFを確認',view:'final'}],0);
-  }catch(e){if(restoreStarted)setPageSaveStatus('error','保存できません');showMessage('danger','復元できません',userFriendlyError(e.message));}
+  }catch(e){if(restoreStarted)setPageSaveStatus('error','保存できません');closePageLayoutRevisions(false);showMessage('danger','復元できません',userFriendlyError(e.message));}
   finally{if(btn&&btn.isConnected){btn.disabled=false;btn.classList.remove('busy');}}
 }
 
@@ -8212,14 +8290,14 @@ async function loadFinalArchives(){
     const r=await api(builtIn?`/api/final/archives?category=${encodeURIComponent(activePreset)}`:`/api/v2/outputs/archives?packId=${encodeURIComponent(packId)}`);
     // 読み込み中に一式を切り替えたら、前の一式の一覧で上書きしない。
     if(!builtIn&&String(activePackId||'')!==packId)return;
-    const list=asArray(r.archives);
+    const list=asArray(r.archives).filter(a=>a&&(a.buildId||a.builtAt||a.outputFileName));
     finalArchivesState=builtIn?{packId:'',loaded:false,list:[]}:{packId,loaded:true,list};
     if(!list.length){setHtmlIfChanged(box,'<div class="caption">保存された出力はまだありません。提出用PDFを出力すると、その時点のPDFを自動で保存します。</div>');return;}
     setHtmlIfChanged(box,list.slice(0,20).map(a=>{
       const marks=builtIn?'':[a.isCurrent?badge('今の提出用PDF','neutral'):'',a.publishedAt?badge(a.isLastPublished?'前回コピーした版':'共有にコピー済み','neutral'):''].join(' ');
       const toBuildId=builtIn?'':packChangeDefaultToBuildId(list,a.volume);
       const compare=toBuildId&&String(a.buildId||'')&&String(a.buildId)!==toBuildId?`<button class="btn ghost compact" type="button" data-archive-compare="${escapeAttr(String(a.buildId))}" data-archive-volume="${escapeAttr(String(a.volume||''))}">今の版と比べる</button>`:'';
-      return `<div class="history-row"><span class="date-col">${escapeHtml(formatDateTime(a.builtAt))}</span><span>${escapeHtml(volumeLabel(a.volume))}</span><span class="subtext">${escapeHtml(String(a.outputFileName||''))}（${Number(a.pageCount||0)}ページ）</span><span>${marks}</span><span>${compare}</span></div>`;
+      return `<div class="history-row"${compare?' data-row-click="[data-archive-compare]"':''}><span class="date-col">${escapeHtml(formatDateTime(a.builtAt))}</span><span>${escapeHtml(volumeLabel(a.volume))}</span><span class="subtext">${escapeHtml(String(a.outputFileName||''))}（${Number(a.pageCount||0)}ページ）</span><span>${marks}</span><span>${compare}</span></div>`;
     }).join(''));
   }catch(e){finalArchivesState={packId:'',loaded:false,list:[]};box.innerHTML=`<div class="caption">読み込めません：${escapeHtml(userFriendlyError(e.message))}</div>`;}
 }
@@ -8261,7 +8339,7 @@ const PACK_CHANGE_KIND_LABELS={content:'内容が変わった','same-look':'原�
 function packChangeKindLabels(row){
   return asArray(row?.kinds).map(kind=>{
     if(kind==='moved'&&row?.shiftOnly)return '前のページが増減したためずれた';
-    if(kind==='renamed'&&row?.fromTitle)return `名前が変わった（${String(row.fromTitle)} → ${String(row.title||'')}）`;
+    if(kind==='renamed'&&row?.fromTitle)return `名前が変わった（「${String(row.fromTitle)}」から「${String(row.title||'')}」）`;
     return PACK_CHANGE_KIND_LABELS[kind]||String(kind||'');
   }).filter(Boolean);
 }
@@ -8297,7 +8375,7 @@ function packChangeSummaryDefinitions(changes){
   return definitions.filter(item=>item[3]).map(([key,label,count])=>({key,label,count}));
 }
 function packChangeVersionHtml(heading,version,kind,changes){
-  if(!version)return `<div class="pack-change-version"><span class="eyebrow">${escapeHtml(heading)}</span><strong>なし</strong></div>`;
+  if(!version)return `<div class="pack-change-version"><span class="pack-change-label">${escapeHtml(heading)}</span><strong>なし</strong></div>`;
   const pages=`${Number(version.pageCount||0)}ページ`;
   let line=`${formatDateTime(version.builtAt)} に出力した版（${pages}）`;
   if(kind==='from'&&changes?.fromReason==='published'&&version.publishedAt)line=`${formatDateTime(version.publishedAt)} にコピーした版（${pages}）`;
@@ -8307,13 +8385,13 @@ function packChangeVersionHtml(heading,version,kind,changes){
   if(kind==='from'&&version.folderName)extra.push(`発行フォルダー ${version.folderName}`);
   if(kind==='to'&&version.isCurrent)extra.push(version.isLatest?'今の提出用PDF':'最後に出力した版');
   if(kind==='to'&&version.outputFileName)extra.push(String(version.outputFileName));
-  return `<div class="pack-change-version"><span class="eyebrow">${escapeHtml(heading)}</span><strong>${escapeHtml(line)}</strong>${extra.length?`<small>${escapeHtml(extra.join('・'))}</small>`:''}</div>`;
+  return `<div class="pack-change-version"><span class="pack-change-label">${escapeHtml(heading)}</span><strong>${escapeHtml(line)}</strong>${extra.length?`<small>${escapeHtml(extra.join('・'))}</small>`:''}</div>`;
 }
 function packChangeRowHtml(row,index){
   const name=[String(row?.sourceName||''),String(row?.sheetName||row?.title||'')].filter(Boolean).join(' / ')||String(row?.title||'');
   const kinds=packChangeKindLabels(row);
   const detail=row?.detailAvailable&&row?.sourceId?`<button class="btn ghost compact" type="button" data-pack-change-detail="${index}">くわしく見る</button>`:'';
-  return `<div class="pack-change-row"><span class="pack-change-pages"><strong>今回 ${escapeHtml(packChangePageLabel(row?.toPage,row?.toSide))}</strong><small>← 前回 ${escapeHtml(packChangePageLabel(row?.fromPage,row?.fromSide))}</small></span><span class="pack-change-name">${escapeHtml(name)}</span><span class="pack-change-kinds">${kinds.map(label=>`<span class="badge neutral">${escapeHtml(label)}</span>`).join(' ')}${row?.message?`<small>${escapeHtml(String(row.message))}</small>`:''}</span><span>${detail}</span></div>`;
+  return `<div class="pack-change-row"${detail?' data-row-click="[data-pack-change-detail]"':''}><span class="pack-change-pages"><strong>今回 ${escapeHtml(packChangePageLabel(row?.toPage,row?.toSide))}</strong><small>前回 ${escapeHtml(packChangePageLabel(row?.fromPage,row?.fromSide))}</small></span><span class="pack-change-name">${escapeHtml(name)}</span><span class="pack-change-kinds">${kinds.map(label=>`<span class="badge neutral">${escapeHtml(label)}</span>`).join(' ')}${row?.message?`<small>${escapeHtml(String(row.message))}</small>`:''}</span><span>${detail}</span></div>`;
 }
 function packChangeArchiveOptionLabel(a){
   const parts=[`${formatDateTime(a?.builtAt)} 出力（${Number(a?.pageCount||0)}ページ）`];
@@ -8350,7 +8428,7 @@ function renderPackChanges(changes,archives){
   const ready=status==='ready';
   const fromHeading=changes?.fromReason==='selected'?'比べる元':'前回',toHeading=changes?.defaultPair===false?'比べる先':'今回';
   const versions=$('pack-change-versions');
-  if(versions)versions.innerHTML=ready||changes?.to?`${packChangeVersionHtml(fromHeading,changes?.from,'from',changes)}<b aria-hidden="true">→</b>${packChangeVersionHtml(toHeading,changes?.to,'to',changes)}`:'';
+  if(versions)versions.innerHTML=ready||changes?.to?`${packChangeVersionHtml(fromHeading,changes?.from,'from',changes)}${packChangeVersionHtml(toHeading,changes?.to,'to',changes)}`:'';
   const notes=asArray(changes?.notes).map(note=>String(note?.message||'')).filter(Boolean);
   if(!ready&&changes?.message&&!notes.includes(String(changes.message)))notes.unshift(String(changes.message));
   const notesBox=$('pack-change-notes');if(notesBox)notesBox.innerHTML=notes.map(text=>`<p class="caption">${escapeHtml(text)}</p>`).join('');
@@ -8381,7 +8459,7 @@ async function loadPackChanges(range={}){
   const requestPath=packChangeRequestPath(packId,packChangeState.targetId,fromBuildId,toBuildId);
   packChangeState.fromBuildId=fromBuildId;packChangeState.toBuildId=toBuildId;packChangeState.requestPath=requestPath;
   packChangeState.filter='all';packChangeReportJob=null;
-  if($('pack-change-notes'))$('pack-change-notes').innerHTML='<p class="caption">変更点を読み込んでいます。</p>';
+  if($('pack-change-notes'))$('pack-change-notes').innerHTML=`<div class="ui-skeleton" role="status"><span class="sr-only">変更点を読み込んでいます。</span><i></i><i></i><i></i></div>`;
   const stale=()=>serial!==packChangeOpenSerial||!isPackChangeOpen()||packChangeState.requestPath!==requestPath;
   try{
     const [response,archives]=await Promise.all([api(requestPath),loadPackChangeArchives(packId)]);
@@ -8689,7 +8767,7 @@ function renderSnapshotHistorySelectionHint(){
   const same=String(from.snapshotId)===String(to.snapshotId);
   const unavailable=!from.visualCompareReady||!to.visualCompareReady;
   const reason=unavailable?String((!from.visualCompareReady?from:to).unavailableReason||'比較用PDFがありません。'):'';
-  box.innerHTML=`<div class="snapshot-comparison-hint"><strong>比較元</strong><span>${escapeHtml(formatDateTime(from.detectedAt))}</span><b aria-hidden="true">→</b><strong>比較先</strong><span>${escapeHtml(formatDateTime(to.detectedAt))}</span></div>`
+  box.innerHTML=`<div class="snapshot-comparison-hint"><strong>比較元</strong><span>${escapeHtml(formatDateTime(from.detectedAt))}</span><strong>比較先</strong><span>${escapeHtml(formatDateTime(to.detectedAt))}</span></div>`
     +`<div class="caption">${escapeHtml(same?'同じ版が選ばれています。異なる2版を選んでください。':unavailable?reason:'古い版を比較元、新しい版を比較先にすると、更新の流れを追いやすくなります。')}</div>`;
   const button=$('snap-diff-btn');if(button)button.disabled=same||unavailable;
 }
@@ -8733,7 +8811,7 @@ async function fetchSnapshotHistoryList(workbookId,force=false){
   }
   try{
     const response=await promise;
-    const list=asArray(response.snapshots);
+    const list=asArray(response.snapshots).filter(s=>s&&s.snapshotId);
     snapshotHistoryResponseCache.set(id,{savedAt:Date.now(),snapshots:list});
     return list;
   }finally{
@@ -8757,9 +8835,9 @@ async function loadSnapshotHistory(options={}){
   if(!state?.inputHistoryEnabled){snapshotHistoryState.snapshots=[];box.innerHTML='<div class="caption">変更履歴の記録がオフになっているため、更新前後の比較は利用できません。比較を使うには、情報システム担当者に変更履歴の有効化を依頼してください。</div>';if(diffBox)diffBox.innerHTML='';return;}
   populateSnapshotHistoryWorkbooks();
   const wbId=String(snapshotHistoryState.workbookId||'');
-  if(!wbId){snapshotHistoryState.snapshots=[];box.innerHTML=workbooksForActivePreset().length?'<div class="caption">対象原稿を選ぶと、版の一覧・差分・保護を表示します。</div>':'<div class="caption">まだ原稿が登録されていません。「原稿を登録・PDF化」で原稿を登録すると、ここで版を比べられます。</div>';if(diffBox)diffBox.innerHTML='';return;}
+  if(!wbId){snapshotHistoryState.snapshots=[];box.innerHTML=workbooksForActivePreset().length?'<div class="caption">対象原稿を選ぶと、版の一覧・差分・保護を表示します。</div>':'<div class="caption">まだ原稿が登録されていません。「1. 原稿をそろえる」で取り込むと、ここで版を比べられます。</div>';if(diffBox)diffBox.innerHTML='';return;}
   const cached=!force?snapshotHistoryCachedRecord(wbId):null;
-  if(!cached)box.innerHTML='<div class="caption">版の一覧を読み込んでいます。</div>';
+  if(!cached)box.innerHTML=skeletonHtml('版の一覧を読み込んでいます。');
   try{
     const list=await fetchSnapshotHistoryList(wbId,force);
     if(requestSerial!==snapshotHistoryLoadSerial||String(snapshotHistoryState.workbookId||'')!==wbId)return;
@@ -8774,11 +8852,19 @@ async function loadSnapshotHistory(options={}){
       const ready=!!s.visualCompareReady;const reason=String(s.unavailableReason||'比較用PDFがありません。');
       const disabled=ready?'':`disabled title="${escapeAttr(reason)}"`;
       const selectedFrom=String(snapshotHistoryState.fromId)===id,selectedTo=String(snapshotHistoryState.toId)===id;
-      return `<li class="snapshot-timeline-item ${selectedFrom?'selected-from ':''}${selectedTo?'selected-to':''}" data-snapshot-id="${escapeAttr(id)}"><span class="snapshot-timeline-marker" aria-hidden="true"></span><div class="snapshot-card"><div class="snapshot-card-main"><div class="snapshot-title"><time>${escapeHtml(formatDateTime(s.detectedAt))}</time>${index===0?badge('最新版','neutral'):''}${pinned?badge('保護中','neutral'):''}</div><p>${ready?'この版は視覚比較に使えます。':escapeHtml(reason)}</p><details><summary>版の詳細</summary><span>現物: ${escapeHtml(retained)} ／ 識別: ${escapeHtml(hash)}</span></details></div><div class="snapshot-card-actions"><div class="snapshot-role-buttons" aria-label="比較での役割"><button class="btn ghost compact ${selectedFrom?'active':''}" type="button" data-snapshot-from="${escapeAttr(id)}" aria-pressed="${selectedFrom}" ${disabled}>比較元にする</button><button class="btn ghost compact ${selectedTo?'active':''}" type="button" data-snapshot-to="${escapeAttr(id)}" aria-pressed="${selectedTo}" ${disabled}>比較先にする</button></div><button class="btn ghost compact" type="button" data-snap-pin="${escapeAttr(id)}" data-pinned="${pinned?'1':'0'}">${pinned?'保護を解除':'この版を保護'}</button></div></div></li>`;
+      return `<li class="snapshot-timeline-item ${selectedFrom?'selected-from ':''}${selectedTo?'selected-to':''}" data-snapshot-id="${escapeAttr(id)}"><span class="snapshot-timeline-marker" aria-hidden="true"></span><div class="snapshot-card"><div class="snapshot-card-main"><div class="snapshot-title"><time>${escapeHtml(formatDateTime(s.detectedAt))}</time>${index===0?badge('最新版','neutral'):''}${pinned?badge('保護中','neutral'):''}</div>${ready?'':`<p>${escapeHtml(reason)}</p>`}<details><summary>版の詳細</summary><span>現物: ${escapeHtml(retained)} ／ 識別: ${escapeHtml(hash)}</span></details></div><div class="snapshot-card-actions"><div class="snapshot-role-buttons" aria-label="比較での役割"><button class="btn ghost compact ${selectedFrom?'active':''}" type="button" data-snapshot-from="${escapeAttr(id)}" aria-pressed="${selectedFrom}" ${disabled}>比較元にする</button><button class="btn ghost compact ${selectedTo?'active':''}" type="button" data-snapshot-to="${escapeAttr(id)}" aria-pressed="${selectedTo}" ${disabled}>比較先にする</button></div><button class="btn ghost compact" type="button" data-snap-pin="${escapeAttr(id)}" data-pinned="${pinned?'1':'0'}">${pinned?'保護を解除':'この版を保護'}</button></div></div></li>`;
     }).join('')}</ol><div class="snapshot-footer-actions"><button class="btn ghost compact" id="snap-swap-btn" type="button" ${ready.length<2?'disabled':''}>比較元・比較先を入れ替え</button><button class="btn primary compact" id="snap-diff-btn" type="button" ${ready.length<2?'disabled':''}>選んだ2版を比較</button></div>`;
     box.querySelectorAll('[data-snap-pin]').forEach(b=>b.addEventListener('click',()=>toggleSnapshotPin(wbId,b.getAttribute('data-snap-pin'),b.getAttribute('data-pinned')==='1',b)));
     box.querySelectorAll('[data-snapshot-from]').forEach(el=>el.addEventListener('click',()=>{snapshotHistoryState.fromId=el.dataset.snapshotFrom;syncSnapshotHistorySelectionInputs();}));
     box.querySelectorAll('[data-snapshot-to]').forEach(el=>el.addEventListener('click',()=>{snapshotHistoryState.toId=el.dataset.snapshotTo;syncSnapshotHistorySelectionInputs();}));
+    // 行を押すと、いまの比較先より古い版は比較元、新しい版は比較先になる。
+    const order=list.map(s=>String(s.snapshotId||''));
+    box.querySelectorAll('.snapshot-timeline-item').forEach(row=>row.addEventListener('click',event=>{
+      if(event.target.closest('button,a,summary,details'))return;
+      const id=String(row.dataset.snapshotId||'');if(!list.find(s=>String(s.snapshotId)===id)?.visualCompareReady||id===String(snapshotHistoryState.toId))return;
+      if(order.indexOf(id)>order.indexOf(String(snapshotHistoryState.toId)))snapshotHistoryState.fromId=id;else snapshotHistoryState.toId=id;
+      syncSnapshotHistorySelectionInputs();
+    }));
     const swap=$('snap-swap-btn');if(swap)swap.addEventListener('click',()=>{const previousFrom=snapshotHistoryState.fromId;snapshotHistoryState.fromId=snapshotHistoryState.toId;snapshotHistoryState.toId=previousFrom;syncSnapshotHistorySelectionInputs();});
     const db=$('snap-diff-btn');if(db)db.addEventListener('click',()=>loadSnapshotDiff(wbId));
     renderSnapshotHistorySelectionHint();
@@ -8824,7 +8910,7 @@ async function viewHistoryContentPdf(workbookId, snapshotId, versionId, sheetNam
   clearPreviewObjectUrl();
   const previewUrl=apiUrl('/api/history/content-pdf',{workbookId,versionId,sheetName,snapshotId});
   $('preview-open-new').href=previewUrl;
-  $('pdf-frame').src=`${previewUrl}#toolbar=1&navpanes=0`;
+  $('pdf-frame').src=`${previewUrl}#toolbar=0&navpanes=0`;
   $('preview-modal').classList.remove('hidden');
   $('preview-close').focus();
 }

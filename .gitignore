@@ -37,6 +37,8 @@ app/lib/java/
 app/lib/pdfbox/pdfbox-app.jar
 app/web/pdfjs/pdf.min.mjs
 app/web/pdfjs/pdf.worker.min.mjs
+app/web/pdfjs/cmaps/
+app/web/pdfjs/standard_fonts/
 
 # Build and language artifacts
 __pycache__/

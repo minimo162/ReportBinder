@@ -79,6 +79,14 @@ function Assert-StagedDependencies([string]$StageRoot, [bool]$IncludeJava) {
         $required += (Join-Path $StageRoot 'app\lib\java\JAVA_VERSION.txt')
     }
     $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+    $maps = Join-Path $StageRoot 'app\web\pdfjs\cmaps'
+    $fonts = Join-Path $StageRoot 'app\web\pdfjs\standard_fonts'
+    if (-not (Get-ChildItem -LiteralPath $maps -File -Filter '*.bcmap' | Where-Object { $_.Length -gt 0 })) {
+        $missing += "$maps\*.bcmap"
+    }
+    if (-not (Get-ChildItem -LiteralPath $fonts -File | Where-Object { $_.Extension -in '.pfb', '.ttf' -and $_.Length -gt 0 })) {
+        $missing += "$fonts\*.pfb or *.ttf"
+    }
     if ($missing.Count -gt 0) {
         throw ("配布物に必要な依存ファイルがありません:`n" + ($missing -join "`n"))
     }

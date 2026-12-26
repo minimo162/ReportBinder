@@ -5,6 +5,7 @@ param(
   [string]$PdfJsVersion = "5.7.284",
   [int]$TemurinFeatureVersion = 17,
   [switch]$SkipBuild,
+  [switch]$PdfJsAssetsOnly,
   [switch]$SkipJava,
   [switch]$PreferSystemJava,
   [switch]$Force
@@ -208,12 +209,34 @@ function Install-PdfJs {
       if ($item.Length -lt [int64]$entry.MinimumBytes) {
         throw "PDF.js file is unexpectedly small: $($entry.Source) ($($item.Length) bytes)"
       }
-      Copy-Item -LiteralPath $entry.Source -Destination $entry.Destination -Force
+      if ($PdfJsAssetsOnly) {
+        if ($entry.Source -like '*.mjs' -and
+            (Get-FileHash -LiteralPath $entry.Source).Hash -ne (Get-FileHash -LiteralPath $entry.Destination).Hash) {
+          throw "Installed PDF.js does not match the requested package. Run the full installer."
+        }
+      } else {
+        Copy-Item -LiteralPath $entry.Source -Destination $entry.Destination -Force
+      }
+    }
+
+    foreach ($name in @('cmaps', 'standard_fonts')) {
+      $source = Join-Path $packageRoot $name
+      $target = Join-Path $PdfJsDir $name
+      if (-not (Test-Path -LiteralPath $source -PathType Container)) {
+        throw "Required PDF.js directory missing: $source"
+      }
+      # Preserve any previous tree outside the runtime instead of merging stale files.
+      if (Test-Path -LiteralPath $target) {
+        $backup = Join-Path $DownloadDir ("previous-$name-" + [Guid]::NewGuid().ToString("N"))
+        Move-Item -LiteralPath $target -Destination $backup
+      }
+      Move-Item -LiteralPath $source -Destination $target
     }
   } finally {
     Remove-Item -LiteralPath $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
   }
 
+  if ($PdfJsAssetsOnly) { return }
   Set-Content -LiteralPath (Join-Path $PdfJsDir "PDFJS_VERSION.txt") `
     -Value "Mozilla PDF.js / pdfjs-dist $PdfJsVersion`nSource: verified npm package tarball`nFiles: pdf.min.mjs, pdf.worker.min.mjs" -Encoding UTF8
 }
@@ -305,6 +328,12 @@ function Install-PortableJava {
   }
 
   return $true
+}
+
+if ($PdfJsAssetsOnly) {
+  Install-PdfJs
+  & (Join-Path $ToolRoot "verify-thirdparty.ps1") -RequirePdfJs
+  return
 }
 
 Install-PdfBox
