@@ -10,6 +10,12 @@ if ([string]::IsNullOrWhiteSpace($SharedAppRoot)) { $SharedAppRoot = $script:App
 $script:SharedAppRoot = [IO.Path]::GetFullPath($SharedAppRoot)
 $script:BootstrapWarning = ''
 $script:IntegrityFailure = ''
+$isolatedRoot = ([string]$env:REPORTBINDER_LOCAL_CONFIG_ROOT).Trim()
+$script:LocalRoot = if ($isolatedRoot) {
+    [IO.Path]::GetFullPath($isolatedRoot)
+} else {
+    Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ReportBinder'
+}
 $runtimeInfoPath = Join-Path $script:AppRoot 'runtime-version.json'
 $script:RuntimeVersion = 'legacy'
 try {
@@ -71,6 +77,23 @@ function Test-StagedTreeIntegrity([string]$StageAppRoot) {
     return [pscustomobject]@{ Verified = $true; Reason = 'ok'; Message = ("{0} ファイルを照合しました。" -f $seen.Count); FileCount = $seen.Count }
 }
 
+# 「資料をPDFにまとめる.cmd」の窓に、ブラウザーが開くまで何が起きているかを出す。
+$showStartupMessage = (-not $LocalRuntime -and -not $Diagnostics -and $env:REPORTBINDER_NO_BROWSER -ne '1')
+if ($showStartupMessage) {
+    Write-Host ''
+    Write-Host '  ReportBinder を起動しています。まもなくブラウザが開きます（15〜30秒ほどかかる場合があります）...'
+}
+
+# 実際の起動は、画面を持たない別プロセス（ローカル版の launch.ps1）が続ける。その起動がブラウザーを
+# 開くか終わるまでメッセージを出しておく。合図が来なくても一定時間で閉じ、窓は残さない。
+function Wait-BrowserHandoff($Process, $OpenedEvent) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ($OpenedEvent.WaitOne(200)) { return }
+        try { if ($Process.HasExited) { return } } catch { return }
+    }
+}
+
 # The shared launcher is intentionally thin. It reads one small version file, installs
 # that immutable app version under LocalAppData when necessary, then restarts this
 # launcher from the local copy. Heavy PowerShell, web, Java and PDFBox files are never
@@ -80,7 +103,7 @@ if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
     $installOwned = $false
     $stageRoot = ''
     try {
-        $runtimeBase = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ReportBinder\runtime\versions') $script:RuntimeVersion
+        $runtimeBase = Join-Path (Join-Path $script:LocalRoot 'runtime\versions') $script:RuntimeVersion
         $localAppRoot = Join-Path $runtimeBase 'app'
         $installedMarker = Join-Path $runtimeBase 'installed.json'
         $ready = (Test-Path -LiteralPath $installedMarker -PathType Leaf) -and
@@ -88,6 +111,11 @@ if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
                  (Test-Path -LiteralPath (Join-Path $localAppRoot 'web\app.js') -PathType Leaf)
         if (-not $ready) {
             $mutexName = 'Local\ReportBinder.RuntimeInstall.' + $script:RuntimeVersion
+            if ($isolatedRoot) {
+                $rootHasher = [Security.Cryptography.SHA256]::Create()
+                try { $mutexName += '.' + [BitConverter]::ToString($rootHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:LocalRoot))) }
+                finally { $rootHasher.Dispose() }
+            }
             $created = $false
             $installMutex = New-Object System.Threading.Mutex($false, $mutexName, [ref]$created)
             try { $installOwned = $installMutex.WaitOne(120000, $false) }
@@ -145,7 +173,17 @@ if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
         $qShared = '"' + ($script:SharedAppRoot -replace '"','\"') + '"'
         $bootstrapArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $qLauncher -LocalRuntime -SharedAppRoot $qShared"
         if ($Diagnostics) { $bootstrapArgs += ' -Diagnostics' }
-        Start-Process -FilePath $psExeBootstrap -ArgumentList $bootstrapArgs -WindowStyle Hidden | Out-Null
+        $openedEvent = $null
+        if ($showStartupMessage) {
+            # 合図は環境変数で渡した名前のイベント。作れなくても起動は続ける。
+            try {
+                $eventName = 'Local\ReportBinder.BrowserOpened.' + [Guid]::NewGuid().ToString('N')
+                $openedEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $eventName)
+                $env:REPORTBINDER_BROWSER_OPENED_EVENT = $eventName
+            } catch { $openedEvent = $null }
+        }
+        $bootstrapProcess = Start-Process -FilePath $psExeBootstrap -ArgumentList $bootstrapArgs -WindowStyle Hidden -PassThru
+        if ($null -ne $openedEvent) { try { Wait-BrowserHandoff $bootstrapProcess $openedEvent } catch { } }
         exit 0
     } catch {
         $script:BootstrapWarning = $_.Exception.Message
@@ -160,7 +198,7 @@ if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
                 '共有フォルダーの管理者に連絡し、配布物を作り直してもらってください。'
             # Add-LaunchLog はこの時点ではまだ定義・初期化されていないため、直接書く。
             try {
-                $bootLogDir = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ReportBinder') 'logs'
+                $bootLogDir = Join-Path $script:LocalRoot 'logs'
                 if (-not (Test-Path -LiteralPath $bootLogDir)) { New-Item -ItemType Directory -Path $bootLogDir -Force | Out-Null }
                 Add-Content -LiteralPath (Join-Path $bootLogDir 'integrity-latest.log') -Encoding UTF8 -Value (
                     '{0} integrity check failed ({1}): {2} source={3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
@@ -182,7 +220,7 @@ if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
 }
 
 $script:RootDir = Split-Path -Parent $script:AppRoot
-$logDir = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ReportBinder') 'logs'
+$logDir = Join-Path $script:LocalRoot 'logs'
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 # 30日より古いログ・ジョブファイルを削除する(*-latest.* は対象外)。
 try {
@@ -573,7 +611,20 @@ h1{margin:0;font-size:18px;line-height:1.45}p{margin:0;color:#6b6f76;font-size:1
 }
 
 
+function Send-BrowserOpenedSignal {
+    # 起動中メッセージの窓を閉じてよい合図。直接起動などで待っている側がいなければ何もしない。
+    $eventName = [string]$env:REPORTBINDER_BROWSER_OPENED_EVENT
+    if ([string]::IsNullOrWhiteSpace($eventName)) { return }
+    $openedEvent = $null
+    try {
+        $openedEvent = [System.Threading.EventWaitHandle]::OpenExisting($eventName)
+        [void]$openedEvent.Set()
+    } catch { }
+    finally { if ($null -ne $openedEvent) { $openedEvent.Dispose() } }
+}
+
 function Open-EdgeBrowser([string]$Url) {
+    if ($env:REPORTBINDER_NO_BROWSER -eq '1') { return $true }
     # ReportBinder must open Microsoft Edge explicitly. Do not use raw URL / explorer / rundll32
     # fallback because older Windows associations can open Internet Explorer.
     if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
@@ -584,6 +635,7 @@ function Open-EdgeBrowser([string]$Url) {
         try {
             Start-Process -FilePath $edge -ArgumentList @($target) -ErrorAction Stop | Out-Null
             Add-LaunchLog "Browser target opened by Microsoft Edge. Edge=$edge Target=$target"
+            Send-BrowserOpenedSignal
             return $true
         } catch { Add-LaunchLog ("Browser open via Microsoft Edge failed: " + $_.Exception.Message) }
     } else {
@@ -594,6 +646,7 @@ function Open-EdgeBrowser([string]$Url) {
         try {
             Start-Process -FilePath ("microsoft-edge:" + $target) -ErrorAction Stop | Out-Null
             Add-LaunchLog "Browser opened by microsoft-edge protocol fallback."
+            Send-BrowserOpenedSignal
             return $true
         } catch { Add-LaunchLog ("Browser open via microsoft-edge protocol failed: " + $_.Exception.Message) }
     }
@@ -605,6 +658,7 @@ function Open-EdgeBrowser([string]$Url) {
         $cmdArgs = '/c start "" msedge.exe "' + $escapedTarget + '"'
         Start-Process -FilePath $cmdExe -ArgumentList $cmdArgs -WindowStyle Hidden -ErrorAction Stop | Out-Null
         Add-LaunchLog "Browser opened by msedge command fallback."
+        Send-BrowserOpenedSignal
         return $true
     } catch { Add-LaunchLog ("Browser open via msedge command fallback failed: " + $_.Exception.Message) }
 
@@ -646,7 +700,7 @@ function Stop-StaleUiServerProcesses([string]$ServerPath) {
             $cmd = Get-ProcessCommandLineText $_
             $cmdLower = $cmd.ToLowerInvariant()
             ((CommandLine-ContainsPath $cmd $ServerPath) -or
-             ($cmdLower -match '[\\/]reportbinder[\\/]runtime[\\/]versions[\\/][^\\/]+[\\/]app[\\/]server\.ps1')) -and
+             (-not $isolatedRoot -and $cmdLower -match '[\\/]reportbinder[\\/]runtime[\\/]versions[\\/][^\\/]+[\\/]app[\\/]server\.ps1')) -and
             ($cmdLower -notmatch '\s-renderjobpath\b') -and
             ($cmdLower -notmatch '\s-diffjobpath\b') -and
             ($cmdLower -notmatch '\s-changereportjobpath\b') -and

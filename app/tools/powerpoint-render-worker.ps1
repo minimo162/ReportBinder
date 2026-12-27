@@ -53,6 +53,15 @@ public static class ReportBinderPowerPointNative {
         if ($newPids.Count -eq 1) { $powerPointPid = $newPids[0] }
     }
     $result.ownedProcessId = $powerPointPid
+    if ($powerPointPid -gt 0 -and $powerPointPid -notin $existingPowerPointPids) {
+        $claimDir = [string]$env:REPORTBINDER_OFFICE_CLAIM_DIR
+        if ($claimDir) {
+            $owner = Get-Process -Id $powerPointPid -ErrorAction Stop
+            if ($owner.ProcessName -ieq 'POWERPNT') {
+                [IO.File]::WriteAllText((Join-Path $claimDir ("POWERPNT-{0}.txt" -f $owner.Id)), [string]$owner.StartTime.ToUniversalTime().Ticks)
+            }
+        }
+    }
     try { $powerPoint.Visible = 0 } catch { }
     try { $powerPoint.DisplayAlerts = 1 } catch { }
     try { $powerPoint.AutomationSecurity = 3 } catch { }

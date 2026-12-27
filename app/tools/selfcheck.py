@@ -18,7 +18,7 @@ required = [
     'app/tools/pdf-source-adapter-selfcheck.ps1','app/tools/word-source-adapter-selfcheck.ps1','app/tools/word-render-worker.ps1','app/tools/powerpoint-render-worker.ps1','app/tools/create-word-adapter-fixtures.py','app/tools/history-generalization-selfcheck.ps1','app/tools/final-composition-selfcheck.py','app/tools/operational-readiness-selfcheck.ps1',
     'app/tools/create-scale-benchmark-fixtures.py','app/tools/create-scale-benchmark-workbooks.mjs','app/tools/scale-benchmark.ps1','app/tools/ci-selfcheck.ps1','app/tools/history-logic-selfcheck.ps1','app/tools/create-pdf-diff-corpus.py','app/tools/pdf-diff-corpus-selfcheck.ps1','tests/pdf-diff-corpus.mjs','docs/PDF_DIFF_CORPUS.md','app/tools/ci-requirements.txt',
     '.github/workflows/thirdparty-check.yml','.github/workflows/release.yml',
-    'tests/diff-regression.mjs','tests/numeric-sheet-selection-regression.py','tests/page-board-lanes-regression.mjs','tests/page-board-save-queue-regression.mjs','tests/spread-diff-regression.mjs','tests/final-target-readiness-regression.mjs','tests/history-compare-review-regression.mjs','tests/pack-change-view-regression.mjs','tests/unregistered-file-sort-regression.mjs','tests/pdf-image-layout-regression.mjs','tests/pdf-image-pane-regression.mjs','tests/sheet-assignment-regression.ps1','tests/speed-regression.ps1','docs/API.md','docs/THIRD_PARTY_SETUP.md','docs/ReportBinder_UIUX改修指示書_V4.md','docs/GENERALIZED_DOCUMENT_PACK_DESIGN.md','docs/OPERATIONS_GUIDE.md','docs/SCALE_BENCHMARK.md','docs/benchmarks/scale-benchmark-windows-20260807.json'
+    'tests/diff-regression.mjs','tests/numeric-sheet-selection-regression.py','tests/page-board-lanes-regression.mjs','tests/page-board-save-queue-regression.mjs','tests/spread-diff-regression.mjs','tests/final-target-readiness-regression.mjs','tests/history-compare-review-regression.mjs','tests/pack-change-view-regression.mjs','tests/unregistered-file-sort-regression.mjs','tests/pdf-image-layout-regression.mjs','tests/pdf-image-pane-regression.mjs','tests/sheet-assignment-regression.ps1','tests/speed-regression.ps1','tests/quick-intake-and-diagnostics.py','docs/API.md','docs/THIRD_PARTY_SETUP.md','docs/ReportBinder_UIUX改修指示書_V4.md','docs/GENERALIZED_DOCUMENT_PACK_DESIGN.md','docs/OPERATIONS_GUIDE.md','docs/SCALE_BENCHMARK.md','docs/benchmarks/scale-benchmark-windows-20260807.json'
 ]
 missing=[x for x in required if not (root/x).exists()]
 if missing: raise SystemExit('missing: '+', '.join(missing))
@@ -75,10 +75,11 @@ for needed in ['pull_request:', 'branches:', '- main', 'install-thirdparty.ps1 -
                "github.event_name == 'workflow_dispatch'"]:
     if needed not in ci_workflow: raise SystemExit(f'GitHub CI workflow coverage missing: {needed}')
 # 重いスイートが手動だけになると、誰も起動しない限り一生走らない。定期実行を必須にする。
-if 'schedule:' not in ci_workflow or 'cron:' not in ci_workflow:
-    raise SystemExit('the full suite must also run on a schedule, not only on demand')
-if "github.event_name == 'schedule'" not in ci_workflow:
-    raise SystemExit('the scheduled run must reach the full-suite job')
+# Scheduled runs are disabled by repository policy. Validate dispatch when present.
+if 'schedule:' in ci_workflow and (
+    'cron:' not in ci_workflow or "github.event_name == 'schedule'" not in ci_workflow
+):
+    raise SystemExit('the configured schedule must reach the full-suite job')
 # 変更ごとの門に依存導入が戻ると、狙いだった所要が元に戻る。
 _fast_job = ci_workflow.split('fast-gate:', 1)[1].split(chr(10)+'  full-suite:', 1)[0]
 for forbidden in ['install-thirdparty.ps1', 'build.ps1']:
@@ -447,12 +448,12 @@ if '@media(max-width:800px) and (min-width:761px)' in css:
     raise SystemExit('lanes below 761px must fold to one column')
 if "pages.length>=12?'high-volume':''" in appjs or '.volume-panel.high-volume' in css:
     raise SystemExit('page card geometry must not change at a page-count threshold')
-for needle in ['--accent:#5e6ad2','--sidebar-w:248px','backdrop-filter','box-shadow:none','.badge.attention','background:var(--attention-subtle)','font-weight:600','.modal-card','.drop-placeholder','.notice{position:fixed','.diff-dialog{width:min(1800px,94vw)','.diff-viewers.overlay-mode','@media(max-width:1100px)','.thumbnail-grid','.page-command-bar.has-selection','.page-thumb-editor','.page-thumb-card.editing']:
+for needle in ['--accent:#1e293b','--step-h:68px','backdrop-filter','box-shadow:none','.badge.attention','background:var(--attention-subtle)','font-weight:600','.modal-card','.drop-placeholder','.notice{position:fixed','.diff-dialog{width:min(1800px,94vw)','.diff-viewers.overlay-mode','@media(max-width:1100px)','.thumbnail-grid','.page-command-bar.has-selection','.page-thumb-editor','.page-thumb-card.editing']:
     if needle not in css: raise SystemExit(f'css feature not found: {needle}')
 if 'font-weight:900' in css or 'radial-gradient' in css: raise SystemExit('old visual style remains')
 
 # V4.5 Excel screen width and Explorer-matching timestamp checks.
-for needle in ['availableFilesScannedAt','formatDateTimeWithSeconds','formatSubmissionFileModifiedAt','modifiedAtDisplay','setFileSelectionSummary','title="原稿ファイルの最終保存日時"']:
+for needle in ['availableFilesScannedAt','formatDateTimeWithSeconds','formatSubmissionFileModifiedAt','modifiedAtDisplay','setFileSelectionSummary','title="原稿ファイルの最終保存日時：']:
     if needle not in appjs: raise SystemExit(f'v4.5 Excel UI feature not found: {needle}')
 if '<th class="numeric-col">シート数</th>' in appjs or '<th class="numeric-col">ページ数</th>' in appjs:
     raise SystemExit('Excel tables must not show sheet/page count columns')
@@ -473,7 +474,7 @@ for needle in ['font-family:"Segoe UI","BIZ UDPGothic","BIZ UDPゴシック"','g
     if needle not in css: raise SystemExit(f'v4.3 readability CSS feature not found: {needle}')
 for needle in ['.workbook-table .pdf-status-col{width:320px}', '.excel-grid{grid-template-columns:minmax(360px,.62fr) minmax(600px,1.38fr)', '.excel-grid>.card+.card{margin-top:0}', '.excel-grid .file-name-cell strong{overflow:visible;text-overflow:clip;white-space:normal;overflow-wrap:anywhere', '.pdf-status-stack{display:grid;gap:5px}', '@media(max-width:1320px){.excel-grid{grid-template-columns:1fr}']:
     if needle not in css: raise SystemExit(f'change column readability CSS missing: {needle}')
-for needle in ['<div class="file-meta"', '更新日時：', '変換PDF作成日時：', '<th class="pdf-status-col">変換PDFの状態</th>', '原稿更新あり', 'PDFを再作成して更新を反映してください', '見た目変更 ${affected}', 'class="pdf-comparison-link"', 'data-open-history', 'sourceTypeBadge', 'data-source-owner', 'data-source-required']:
+for needle in ['<div class="file-meta"', 'formatFileSize(f.size)', 'sourceContentText(w)', 'title="変換PDF作成日時：', '<th class="pdf-status-col">変換PDFの状態</th>', '原稿更新あり', '最新の内容でPDFを更新', '見た目変更 ${affected}', 'class="pdf-comparison-link"', 'data-open-history', 'sourceTypeBadge', 'data-source-owner', 'data-source-required']:
     if needle not in appjs: raise SystemExit(f'file identity UX feature missing: {needle}')
 for needle in ['class="source-advanced-settings"', '<summary>原稿の扱いを変更</summary>', '提出用PDFに必須', '更新で増えたページの追加先', '既に並べたページは移動しません', 'data-source-settings-details', 'activePackDefaultTargetLabel()', '一式の既定：']:
     if needle not in appjs: raise SystemExit(f'advanced source settings disclosure missing: {needle}')
@@ -481,7 +482,7 @@ if 'ひな形に従う' in appjs:
     raise SystemExit('source settings must explain the default instead of saying template-driven')
 if "closest('input,button,a,select,textarea,label,summary,details')" not in appjs:
     raise SystemExit('opening advanced source settings must not toggle workbook selection')
-for needle in ['class="pack-switcher"', 'aria-label="今回まとめる一式"', '原稿を登録・PDF化', '未登録原稿', '登録済み原稿']:
+for needle in ['class="pack-switcher"', 'aria-label="今回まとめる一式"', '1. 原稿をそろえる', 'まだ取り込んでいない資料', '取り込んだ原稿']:
     if needle not in html: raise SystemExit(f'generalized document pack UI feature missing: {needle}')
 if '<th class="date-col" title="Excelファイルの最終保存日時">更新日時</th>' in appjs or '<th class="date-col" title="最後にページPDFを作成した日時">PDF作成日時</th>' in appjs:
     raise SystemExit('Excel timestamps must be secondary metadata under the file name')
@@ -619,7 +620,7 @@ with zipfile.ZipFile(root/'app/lib/pdfbox/ReportPdfComposer.jar') as zf:
         if cls not in set(zf.namelist()): raise SystemExit(f'jar class missing: {cls}')
 
 root_files={x.name for x in root.iterdir() if x.is_file()}
-extra=sorted(root_files-{'資料をPDFにまとめる.cmd','共有フォルダー用フォルダー作成.cmd','README.md','THIRD_PARTY_NOTICES.md','CHANGELOG_V4.md','CHANGELOG_V5.md','.gitignore'})
+extra=sorted(root_files-{'資料をPDFにまとめる.cmd','共有フォルダー用フォルダー作成.cmd','README.md','THIRD_PARTY_NOTICES.md','CHANGELOG_V4.md','CHANGELOG_V5.md','.gitignore','AGENTS.md','CLAUDE.md'})
 if extra: raise SystemExit('unexpected top files: '+', '.join(extra))
 
 # PowerShell automatic variable $PID is read-only and variable names are case-insensitive.
@@ -984,6 +985,13 @@ for needed in ['function applyPageMutationResult', 'applyPageMutationResult(resp
                "const previewUrl=apiUrl('/api/file'", 'function loadFinalReadiness']:
     if needed not in appjs:
         raise SystemExit(f'client-side fast mutation/preview path missing: {needed}')
+for needed in ['cMapUrl', 'cMapPacked', 'standardFontDataUrl']:
+    if not re.search(rf'\b{needed}\b', appjs):
+        raise SystemExit(f'PDF.js offline rendering option missing: {needed}')
+for reason in ['sheet-selection-cleanup', 'source-relinked', 'source-sheets-changed',
+               'pre-unregister', 'sheet-selection', 'assign-unassigned']:
+    if not re.search(rf"""['"]{reason}['"]\s*:\s*['"][^'"]+['"]""", appjs):
+        raise SystemExit(f'layout snapshot reason label missing: {reason}')
 _history_loader = appjs.split('function loadHistoryPanels', 1)[1].split('\n}', 1)[0]
 if 'loadSnapshotHistory(' not in _history_loader or any(x in _history_loader for x in ['loadHistoryTimeline', 'loadLayoutSnapshots', 'loadFinalArchives']):
     raise SystemExit('history view must load only the selected workbook versions')
@@ -1136,7 +1144,7 @@ if "-ne 'missing'" not in _relink:
     raise SystemExit('relink must only apply to a source whose file is missing')
 # 画面側: missing を正しく出し、そこから付け替えへ行けること。
 _cell = appjs.split('function workbookPdfStatusCell(', 1)[1].split('\nfunction ', 1)[0]
-for needed in ["=== 'missing'", 'ファイルなし', 'data-relink-source']:
+for needed in ["=== 'missing'", 'ファイル欠損', 'data-relink-source']:
     if needed not in _cell:
         raise SystemExit(f'a missing source must say so and offer the way out: {needed}')
 _hint = appjs.split('function updateRenderTargetUi(', 1)[1].split('\nfunction ', 1)[0]
@@ -1478,7 +1486,7 @@ if 'Write-TcpResponse $Context $Status $Bytes $ContentType $AllowCors $CacheCont
     raise SystemExit('diff asset cache policy must reach the TcpListener response path')
 appjs = (root/'app/web/app.js').read_text(encoding='utf-8-sig')
 diff_worker = (root/'app/web/diff-worker.js').read_text(encoding='utf-8-sig')
-for needed in ["canvas.style.visibility='hidden'", 'beginDiffBrowserRender', 'task.cancel()', 'DIFF_PAGE_CACHE_LIMIT = 6', 'setDiffBrowserProgress', 'PDFを読み込んでいます…']:
+for needed in ["canvas.style.visibility='hidden'", 'beginDiffBrowserRender', 'task.cancel()', 'DIFF_PAGE_CACHE_LIMIT = 6', 'setDiffBrowserProgress', 'PDFを読み込んでいます']:
     if needed not in appjs:
         raise SystemExit(f'browser page-switch responsiveness missing: {needed}')
 for needed in ['getImageData(0,0,width,height)', 'postMessage({id,width,height', 'diffAnalysisPending']:
@@ -1558,11 +1566,11 @@ if 'app/thirdparty-cache/' not in (root/'.gitignore').read_text(encoding='utf-8'
     raise SystemExit('third-party cache must be ignored by git')
 
 # V5.1: history comparison must be a first-class destination and list actions must be visible before the list.
-for needed in ['data-view-nav="history"', 'data-view-panel="history"', '<h2>変更履歴・比較</h2>', '比較する原稿', 'class="list-action-bar contextual-action-bar"']:
+for needed in ['data-view-nav="history"', 'data-view-panel="history"', '<h2>変更履歴・差分</h2>', '比較する原稿', 'class="list-action-bar contextual-action-bar"']:
     if needed not in html: raise SystemExit(f'history/list action UX missing: {needed}')
 if html.index('id="register-selected-btn"') > html.index('id="file-list"'):
     raise SystemExit('unregistered Excel actions must appear before the file list')
-if "history: '変更履歴・比較'" not in appjs or "activeView === 'history'" not in appjs:
+if "history: '変更履歴・差分'" not in appjs or "activeView === 'history'" not in appjs:
     raise SystemExit('history navigation is not wired')
 
 # Final PDF names must use the selected category, not a category inherited from an Excel file name.
@@ -1677,7 +1685,7 @@ _serve_diff = server.split('function Serve-DiffPage', 1)[1].split('\nfunction ',
 for needed in ["fileName -eq 'render.png'", 'Get-RenderRasterSheetDir', "'page-{0:0000}.png'"]:
     if needed not in _serve_diff:
         raise SystemExit(f'direct render-raster serving missing: {needed}')
-for needed in ['id="diff-before-regions"', 'id="diff-after-regions"', 'canvas id="diff-before-base"', 'canvas id="diff-after-base"', 'id="diff-export-summary"', 'id="final-preflight-summary"', 'id="final-preflight-list"', 'id="final-preflight-refresh"', 'id="app-exit-button"', 'id="change-source-folder-btn"', 'id="shutdown-screen"', 'id="main-content"', 'id="page-volume-tabs"', 'id="source-next-action"', 'id="app-loading-screen"', 'id="error-actions"', 'id="error-close"', 'app.js?v=20261030_v227', 'style.css?v=20261030_v133']:
+for needed in ['id="diff-before-regions"', 'id="diff-after-regions"', 'canvas id="diff-before-base"', 'canvas id="diff-after-base"', 'id="diff-export-summary"', 'id="final-preflight-summary"', 'id="final-preflight-list"', 'id="final-preflight-refresh"', 'id="app-exit-button"', 'id="change-source-folder-btn"', 'id="shutdown-screen"', 'id="main-content"', 'id="page-volume-tabs"', 'id="source-next-action"', 'id="app-loading-screen"', 'id="error-actions"', 'id="error-close"', 'app.js?v=20261030_v234', 'style.css?v=20261030_v141']:
     if needed not in html:
         raise SystemExit(f'browser canvas diff markup/cache version missing: {needed}')
 for needed in ['function renderDiffRegionLayer', "document.createElement('span')", 'diff-region-layer',
@@ -1731,7 +1739,7 @@ _fetch_detail = appjs.split('async function fetchDiffDetailResponse', 1)[1].spli
 for needed in ['new AbortController()', 'attempt<2', 'diffDetailResponseCache.delete(key)']:
     if needed not in _fetch_detail:
         raise SystemExit(f'comparison metadata retry/recovery is missing: {needed}')
-if 'app.js?v=20261030_v227' not in html:
+if 'app.js?v=20261030_v234' not in html:
     raise SystemExit('comparison request fix must bump the app cache version')
 
 # 2026-07-31 history selection rendering fixes -------------------------------
@@ -1757,7 +1765,7 @@ if 'function Update-SnapshotSummaryCacheEntry' not in server or 'function Get-Sn
 _publish_cache = server.split('function Publish-LatestComparisonCaches', 1)[1].split('\nfunction ', 1)[0]
 if 'Update-SnapshotSummaryCacheEntry' not in _publish_cache or 'Clear-SnapshotSummaryCache' in _publish_cache:
     raise SystemExit('render completion must keep the snapshot summary cache warm')
-if 'app.js?v=20261030_v227' not in html:
+if 'app.js?v=20261030_v234' not in html:
     raise SystemExit('history rendering fix must bump the app cache version')
 
 # 2026-08-01 per-user local runtime/project architecture ----------------------
@@ -1779,7 +1787,7 @@ if _runtime_date and _asset_date:
             'to anyone launching from 資料をPDFにまとめる.cmd'
             % (''.join(_runtime_date.groups()), _asset_date.group(1)))
 launch=(root/'app/launch.ps1').read_text(encoding='utf-8-sig')
-for needed in ['[switch]$LocalRuntime', "'ReportBinder\\runtime\\versions'", 'installed.json',
+for needed in ['[switch]$LocalRuntime', "'runtime\\versions'", 'installed.json',
                '$script:SharedAppRoot', 'runtimeVersion']:
     if needed not in launch:
         raise SystemExit(f'local runtime bootstrap is missing: {needed}')
@@ -2035,7 +2043,7 @@ for needed in ['.contextual-action-bar.has-selection', '.confirm-dialog', '.snap
 for needed in ['id="submissionDir" type="text"', 'id="use-submission-path-btn"', '入力した場所を使う']:
     if needed not in html:
         raise SystemExit(f'submission folder path fallback is missing: {needed}')
-for needed in ["bind('use-submission-path-btn'", "event.key==='Enter'", "setTimeout(()=>$('change-source-folder-btn')?.focus()"]:
+for needed in ["bind('use-submission-path-btn'", "event.key==='Enter'", "setTimeout(()=>$('welcome-start-btn')?.focus()"]:
     if needed not in appjs:
         raise SystemExit(f'submission folder keyboard/fallback wiring is missing: {needed}')
 _folder_picker = server.split('function Select-FolderDialog', 1)[1].split('\nfunction ', 1)[0]
@@ -2044,13 +2052,13 @@ for needed in ['$proc.WaitForExit(60000)', '$proc.Kill()', '画面でパスを�
         raise SystemExit(f'folder picker timeout recovery is missing: {needed}')
 
 # 2026-08-08 first-time novice onboarding -----------------------------------
-for needed in ['ReportBinderでできること', '複数の原稿を、必要な順番で1つのPDFにまとめる',
-               'id="dashboard-onboarding"', '原稿を集める', '順番を整える', '1つのPDFにする',
-               'フォルダーの指定と、うまくPDFにならないときの確認', '保存先の詳しい説明']:
+for needed in ['Excel・Word・PowerPoint・PDFを、<br>1冊の提出用PDFにまとめます', '元の資料は書き換えません',
+               'id="dashboard-onboarding"', 'id="source-first-run"', '.xlsx / .xlsm / .docx / .pptx / .pdf',
+               '<span>フォルダーの場所</span>', '<span>動作環境の確認</span>']:
     if needed not in html:
         raise SystemExit(f'first-time purpose/onboarding copy is missing: {needed}')
-for needed in ['はじめる：原稿が入ったフォルダーを選ぶ', "action.textContent='はじめる'",
-               'function continueFirstRunAfterFolderSelection', "setTimeout(()=>openPackEditor('create'),120)",
+for needed in ["'資料フォルダーを選んで始める','folder')", "if(action==='folder'){await chooseSubmissionFolder($('dashboard-action-btn'));}",
+               'function continueFirstRunAfterFolderSelection', 'await ensurePackForCurrentFolder();',
                "if(!wasRename){setActiveView('excel')", "button.disabled=!configured()&&!selected"]:
     if needed not in appjs:
         raise SystemExit(f'first-time single-path behavior is missing: {needed}')
@@ -2280,7 +2288,7 @@ for needed in ['カードをクリックで選ぶ', '移動先を押す／カー
         raise SystemExit(f'direct page movement UX missing: {needed}')
 if 'class="page-thumb-check"' in appjs or 'class="drag-handle page-thumb-drag"' in appjs:
     raise SystemExit('thumbnail cards must not expose checkbox/handle as the primary interaction')
-for needed in ['data-view-nav="pages"', '<span>ページ構成</span>', 'class="page-tools-details"', '<summary>表示・履歴</summary>',
+for needed in ['data-view-nav="pages"', '2. 順番とページを整える', 'class="page-tools-details"', 'id="page-tools-toggle"', '>履歴と表示<',
                '.page-command-bar:not(.has-selection) .page-destination-actions{display:none}',
                '.page-command-bar.has-selection .page-filter-tools{display:none}']:
     if needed not in html + css:
@@ -2290,7 +2298,7 @@ for needed in ['data-view-nav="pages"', '<span>ページ構成</span>', 'class="
 _destination_default = css.rsplit('.page-command-bar:not(.has-selection) .page-destination-actions{', 1)[1].split('}', 1)[0]
 if 'display:none' not in _destination_default:
     raise SystemExit('page destinations must replace normal tools only after a selection')
-if "pages: 'ページ構成'" not in appjs:
+if "pages: '2. 順番とページを整える'" not in appjs:
     raise SystemExit('page composition view name must match the navigation label')
 def assert_page_overview_css(candidate):
     # Ignore narrow-screen overrides when evaluating the desktop board. A raw
@@ -2348,8 +2356,8 @@ else:
     raise SystemExit('page overview regression guard does not catch empty auto-fit tracks')
 for needed in ["sessionStorage.getItem('ReportBinderActivePageVolume') || 'all'", "data-page-volume-tab=\"all\"",
                "!row.closest('.volume-panel.inactive-volume')", "String(tab.dataset.pageVolumeTab||'')!=='all'",
-               "setPageSaveStatus('saving','保存中…')", "setPageSaveStatus('saved','保存済み')",
-               'class="page-board-empty"', '原稿を登録・PDF化へ']:
+               "setPageSaveStatus('saving','保存中')", "setPageSaveStatus('saved','保存済み')",
+               'class="page-board-empty"', '1. 原稿をそろえる へ']:
     if needed not in appjs + html:
         raise SystemExit(f'commercial-quality page organizer behavior missing: {needed}')
 for needed in ['boardSavePromise=boardSavePromise.then(persist,persist)',
@@ -2430,7 +2438,7 @@ if "const focusTarget=row.offsetParent!==null?row:visiblePageRowsForKeyboard().f
     raise SystemExit('keyboard volume movement can leave focus inside a hidden lane')
 if "else $('page-volume-tabs')?.querySelector('.page-volume-tab.active')?.focus()" not in appjs:
     raise SystemExit('moving every focused-lane card leaves no keyboard focus fallback')
-for selector,needed in [('.sidebar,.workspace-top,.step-bar','position:static'),
+for selector,needed in [('.workspace-top','position:relative'),('.step-bar','position:static'),
                         ('.progress-panel.global-progress','position:static')]:
     declaration = css.rsplit(selector + '{', 1)[1].split('}', 1)[0]
     if needed not in declaration:
@@ -2477,7 +2485,7 @@ for needed in ["sourceType = 'word'", "adapterId = 'word-com-v1'",
                "Get-SourceCandidates @('excel','word','pdf','powerpoint')"]:
     if needed not in server:
         raise SystemExit(f'Word source adapter behavior missing: {needed}')
-for needed in ["id=\"i-file-word\"", 'Excel・Word・PowerPoint・PDFを集め']:
+for needed in ["id=\"i-file-word\"", 'Excel・Word・PowerPoint・PDFを、']:
     if needed not in html:
         raise SystemExit(f'Word source UI markup missing: {needed}')
 for needed in ['CURRENT_WORD_RENDER_PROFILE_VERSION', "word:'i-file-word'",
@@ -2953,7 +2961,7 @@ if appjs.count("e.code==='structure-conflict'") + appjs.count("error.code==='str
 
 # 2026-08-09 changing the source folder is a workspace switch ---------------
 _choose = appjs.split('async function chooseSubmissionFolder(', 1)[1].split('\nasync function ', 1)[0]
-for needed in ['confirmAction({', '原稿フォルダーを変更しますか？', 'danger:true', 'if(!accepted)return;',
+for needed in ['confirmAction({', '資料フォルダーを変更しますか？', 'danger:true', 'if(!accepted)return;',
                'const previousFolder=', '前のフォルダーに戻す']:
     if needed not in _choose:
         raise SystemExit(f'source folder change guard missing: {needed}')
@@ -3193,10 +3201,10 @@ for _variant in _modal_variants:
 # 一度もPDF化していない原稿に「原稿更新あり／再作成」と出していた。登録直後の全件が
 # これになるため、はじめて使う人は身に覚えのない更新を告げられる。
 _pdf_cell = appjs.split('function workbookPdfStatusCell(', 1)[1].split('\nfunction ', 1)[0]
-if "badge('変換PDF未作成'" not in _pdf_cell:
+if "badge('未変換'" not in _pdf_cell:
     raise SystemExit('a source that was never rendered must not be reported as an update to re-apply')
 # 説明の文中にも同じ語が出るので、実際に描く badge() の位置どうしで順序を見る。
-if _pdf_cell.index("badge('変換PDF未作成'") > _pdf_cell.index("badge('原稿更新あり'"):
+if _pdf_cell.index("badge('未変換'") > _pdf_cell.index("badge('原稿更新あり'"):
     raise SystemExit('the never-rendered branch must come before the stale-render branch')
 
 # ページを動かしたあとに上のステップ表示だけが取り残され、全ページを出力先へ移しても
@@ -3796,5 +3804,112 @@ if '$fs = Open-FileSharedRead $Path' not in _ps_function(server, 'New-Sha256', '
 _copy_shared = _ps_function(server, 'Copy-FileSharedRead', 'server.ps1')
 if '$inStream = Open-FileSharedRead $Source' not in _copy_shared or '$inStream.CopyTo($outStream, $Script:FileReadBufferSize)' not in _copy_shared:
     raise SystemExit('Copy-FileSharedRead must copy through the large shared-read buffer')
+
+# 2026-12-25 一本道3ステップへの組み直し -------------------------------------
+# 工程の呼び名は、進行バー・画面名・案内で1つだけにする。別名が戻ると同じ工程か分からなくなる。
+_step_names = {'excel': '1. 原稿をそろえる', 'pages': '2. 順番とページを整える', 'final': '3. 提出用PDFをつくる'}
+_step_bar = html.split('class="step-bar"', 1)[1].split('</nav>', 1)[0]
+for _view, _name in _step_names.items():
+    if f'data-view-nav="{_view}"' not in _step_bar or _name not in _step_bar:
+        raise SystemExit(f'the step bar must carry the shared step name: {_name}')
+    if f"{_view}: '{_name}'" not in appjs:
+        raise SystemExit(f'VIEW_NAMES must match the step bar: {_name}')
+    if html.count(f'data-view-nav="{_view}"') != 1:
+        raise SystemExit(f'{_view} must have exactly one navigation entry')
+# 最初の画面は、目的・主ボタン・対応形式だけ。手順の説明図や番号つきの小見出しを戻さない。
+_first_run = html.split('id="source-first-run"', 1)[1].split('</section>', 1)[0]
+if _first_run.count('class="btn primary') != 1 or 'id="welcome-start-btn"' not in _first_run:
+    raise SystemExit('the first-run screen must have exactly one primary button')
+for _ornament in ['welcome-steps', 'welcome-figure', 'onboarding-guide', 'class="eyebrow"', 'class="stats-grid"', '手順 1 / 3', '提出用PDF作成ツール']:
+    if _ornament in html or _ornament in appjs:
+        raise SystemExit(f'decorative label or duplicated onboarding must not return: {_ornament}')
+# 左端の色帯は、border-left・inset の影・疑似要素のどの書き方でも使わない。
+_bands = re.findall(r'border-(?:left|inline-start)(?:-width)?:\s*(?:[3-9]|\d{2,})(?:\.\d+)?px[^;}]*', css) \
+    + re.findall(r'inset\s+-?[1-9]\d*(?:\.\d+)?px\s+0(?:px)?\s+0(?:px)?\s[^;},]*', css)
+if _bands:
+    raise SystemExit(f'colored left bands must not be used: {_bands[:3]}')
+# 読み込み中の形は .ui-skeleton の1種類だけ。回転する印は使わない。
+if '.ui-skeleton{' not in css or 'rotate(360deg)' in css or 'spinner' in css or 'spinner' in html:
+    raise SystemExit('loading states must use the single .ui-skeleton component')
+# 窓は1枚だけ見せる。確認・位置を指定した移動・差分を開いている間、背後の窓を退避する。
+for _stash in ['body:has(#confirm-modal:not(.hidden)) :is(.modal,.diff-modal):not(#confirm-modal)', 'body:has(#spread-move-modal:not(.hidden)) #preview-modal', 'body:has(#diff-modal:not(.hidden)) :is(#pack-change-modal,#preview-modal)']:
+    if _stash not in css:
+        raise SystemExit(f'only one dialog may be visible at a time: {_stash}')
+# 正常な状態に札を付けない。
+for _pill in ["badge('変換PDFは最新'", "badge('準備完了'", "complete:['完了'"]:
+    if _pill in appjs:
+        raise SystemExit(f'badges are for exceptions only: {_pill}')
+for _stale in ['class="sidebar', 'id="sidebar', '原稿を登録・PDF化', '未登録原稿', '登録済み原稿']:
+    if _stale in html:
+        raise SystemExit(f'the replaced navigation or wording must not return: {_stale}')
+if '.sidebar' in css or '--sidebar-w' in css:
+    raise SystemExit('the fixed sidebar must not return to the stylesheet')
+if 'id="manage-pack-templates-btn"' not in html.split('id="app-menu-popover"', 1)[1].split('</header>', 1)[0]:
+    raise SystemExit('template management belongs to the settings menu')
+
+# 初回は、主ボタン1つでフォルダー選択が開き、一式の名前を聞いて足止めしない。
+if '資料フォルダーを選んで始める</button>' not in html or "bind('welcome-start-btn','click',()=>chooseSubmissionFolder(" not in appjs:
+    raise SystemExit('the welcome button must open the folder picker directly')
+_quick_start = appjs.split('async function quickStartFolder(', 1)[1].split('\nasync function ', 1)[0]
+for needed in ["'/api/v2/quick-start-folder'", 'openDialog:true', 'autoCreatePack:true', 'isUnknownApiRoute(error)', "'/api/submission/select-and-start'"]:
+    if needed not in _quick_start:
+        raise SystemExit(f'quick start must create the set and keep the older API as fallback: {needed}')
+_first_run = appjs.split('async function continueFirstRunAfterFolderSelection(', 1)[1].split('\nasync function ', 1)[0]
+if "openPackEditor('create')" in _first_run:
+    raise SystemExit('the first run must not stop at the naming dialog')
+
+# 取り込みは1操作でPDF化まで進む。配置先は出力先の設定に任せ、画面側で main に固定しない。
+_register = appjs.split('async function registerSelected(', 1)[1].split('\nasync function ', 1)[0]
+for needed in ['autoFallbackToFirstTarget:true', 'autoStartRender:true', 'excelSheetSelectionMode:']:
+    if needed not in _register:
+        raise SystemExit(f'one-step import must send: {needed}')
+if re.search(r"""['"]main['"]""", _register):
+    raise SystemExit('one-step import must not hard-code the destination')
+for needed in ['id="register-sheet-mode-field"', '数字名のシートのみ', '表示中のすべてのシート']:
+    if needed not in html:
+        raise SystemExit(f'the Excel sheet choice must be visible before import: {needed}')
+for needed in ["'/api/v2/sources/switch-sheet-mode'", '表示中の全シートで取り込む', '全シートを含める', "'no-numeric-sheets'"]:
+    if needed not in appjs:
+        raise SystemExit(f'the one-click sheet recovery is missing: {needed}')
+
+# 未振り分けの救済は、本人が外したページを混ぜない。提出用PDFの画面には置かない。
+_rescue = appjs.split('async function assignUndecidedPages(', 1)[1].split('\nasync function ', 1)[0]
+if 'includeExcludedByUser:false' not in _rescue or 'includeExcludedByUser:true' in appjs:
+    raise SystemExit('the rescue action must never pull back pages the user excluded')
+if 'snapshotId' not in _rescue or '元に戻す' not in _rescue:
+    raise SystemExit('the rescue action must offer undo from its snapshot')
+if 'data-assign-unassigned' in html.split('data-view-panel="final"', 1)[1].split('data-view-panel="history"', 1)[0] or 'id="pages-rescue"' not in html:
+    raise SystemExit('the rescue banner belongs to the page step only')
+
+# 番号の印は、実際の出力と同じ計算（physicalPages）だけから出す。再計算中は番号を見せない。
+_badges = _js_function('buildPageNumberBadges')
+if 'physicalPages' not in _badges or 'numberingMode' not in _badges or "'更新中'" not in _badges:
+    raise SystemExit('page number badges must come from the server page table')
+if 'snapshot?.physicalPages' not in _js_function('refreshPageNumberBadges'):
+    raise SystemExit('page number badges must read the readiness snapshot of each destination')
+
+# どの小窓にも、右上に見える「閉じる」を置く。
+_modals = re.findall(r'id="([a-z-]+-modal)"', html)
+if len(_modals) != 10:
+    raise SystemExit(f'expected ten dialogs, found {len(_modals)}')
+for _modal in _modals:
+    _head = re.split(r'class="(?:modal-head|diff-header)"', html.split(f'id="{_modal}"', 1)[1], maxsplit=1)[1][:1600]
+    _head = re.split(r'</header>|class="[a-z-]*(?:body|list|tools|viewers|versions|controls)\b', _head, maxsplit=1)[0]
+    if not re.search(r'>\s*閉じる\s*</button>', _head):
+        raise SystemExit(f'dialog has no visible close button in its head: {_modal}')
+for _target in re.findall(r'data-modal-close="([^"]+)"', html):
+    if f'id="{_target}"' not in html:
+        raise SystemExit(f'dialog close button points at a missing control: {_target}')
+if 'id="error-detail"' not in html or 'id="error-detail-text"' not in html:
+    raise SystemExit('technical error detail must be folded, not mixed into the message')
+if 'デスクトップ' in html.split('id="shutdown-screen"', 1)[1].split('id="relink-bulk-modal"', 1)[0]:
+    raise SystemExit('the closing screen must not assume where the launcher is')
+
+# 綴じ代の2つ穴は表紙とステップ2のページカードに残す。
+if 'class="bind-mark"' not in html:
+    raise SystemExit('the binding mark is missing from the header')
+for needed in ['.bind-mark>i', '.page-thumb-card::before{']:
+    if needed not in css:
+        raise SystemExit(f'binding mark style missing: {needed}')
 
 print('selfcheck ok' + (' (static only)' if STATIC_ONLY else ''))

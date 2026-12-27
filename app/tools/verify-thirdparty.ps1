@@ -94,6 +94,15 @@ if ($RequirePdfJs) {
   [void](Assert-File -Path $pdfJsWorker -MinimumBytes 500000)
   [void](Assert-File -Path $pdfJsLicense -MinimumBytes 1000)
   [void](Assert-File -Path $pdfJsVersion -MinimumBytes 20)
+  $maps = Get-ChildItem -LiteralPath (Join-Path $PdfJsDir 'cmaps') -File -Filter '*.bcmap' |
+    Where-Object { $_.Length -gt 0 } | Measure-Object -Property Length -Sum
+  if ($maps.Count -lt 100 -or $maps.Sum -lt 500000) { # ps51-count-ok
+    throw "PDF.js CMaps incomplete: $($maps.Count) files, $($maps.Sum) bytes."
+  }
+  $fonts = @(Get-ChildItem -LiteralPath (Join-Path $PdfJsDir 'standard_fonts') -File |
+    Where-Object { $_.Extension -in '.pfb', '.ttf' -and $_.Length -gt 0 })
+  if (!$fonts.Count) { throw "PDF.js standard fonts are missing." }
+  Write-Host "PDF.js CMaps: $($maps.Count) ($($maps.Sum) bytes), standard fonts: $($fonts.Count)"
 
   $pdfJsVersionText = Get-Content -LiteralPath $pdfJsVersion -Raw
   if ($pdfJsVersionText -notmatch "pdfjs-dist 5\.7\.284") {
