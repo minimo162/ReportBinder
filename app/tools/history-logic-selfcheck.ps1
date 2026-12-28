@@ -73,7 +73,7 @@ Assert-HistoryTest (@((Get-DiffReviewStateForContext 'ja' $rerenderedReviewConte
 $sourcePath = Join-Path $submissionDir 'history-source.pdf'
 $sourceTextPath = Join-Path $submissionDir 'history-source.txt'
 [IO.File]::WriteAllText($sourceTextPath, 'immutable history source', (New-Object Text.UTF8Encoding($false)))
-$pdfRun = Invoke-NativeCapture (Resolve-JavaExe) @('-jar', (Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'), 'TextToPDF', '-standardFont', 'Helvetica', '-fontSize', '12', $sourcePath, $sourceTextPath)
+$pdfRun = Invoke-NativeCapture (Get-Command python.exe).Source @('-B',(Join-Path $Script:AppRoot 'tools\final-composition-selfcheck.py'),'--fixture',$sourceTextPath,$sourcePath)
 Assert-HistoryTest ([int]$pdfRun.exitCode -eq 0 -and (Test-Path -LiteralPath $sourcePath)) ("History source PDF creation failed: " + [string]$pdfRun.text)
 $batch = Register-SourcesBatch 'ja' @('history-source.pdf') 'ecm' 'pdf'
 Assert-HistoryTest ([int]$batch.registeredCount -eq 1 -and [int]$batch.errorCount -eq 0) ("History source registration failed: " + ($batch | ConvertTo-Json -Depth 8 -Compress))
@@ -130,7 +130,7 @@ $beforeRender = @(Get-SnapshotSummaries 'ja' $sourceId | Where-Object { [string]
 Assert-HistoryTest ($beforeRender.Count -eq 1 -and -not [bool]$beforeRender[0].visualCompareReady) 'Pre-render history summary did not reproduce the unavailable state.'
 $Script:CurrentRenderEnvFingerprint = 'history-selfcheck-env'
 Write-RenderRecord 'ja' $sourceId $cacheSnapshotId $cacheVersionId 'normal' $true ([pscustomobject][ordered]@{
-    analyzerVersion=1; javaVersion='test'; javaVendor='test'
+    analyzerVersion=1; renderer='winrt-pdf'
     sheets=@([ordered]@{ sheetName='Summary'; visualHash='abc'; status='ok' })
 })
 $afterRender = @(Get-SnapshotSummaries 'ja' $sourceId | Where-Object { [string]$_.snapshotId -eq $cacheSnapshotId } | Select-Object -First 1)
@@ -160,7 +160,7 @@ $longVersionId = 'version-' + ('v' * 40)
 $longRenderPath = Join-Path (Get-RenderRecordDir 'ja' $longWorkbookId $longSnapshotId $longVersionId) 'visual-hashes.json'
 Assert-HistoryTest ($longRenderPath.Length -gt 260) 'Long-path history fixture did not exceed MAX_PATH.'
 Write-RenderRecord 'ja' $longWorkbookId $longSnapshotId $longVersionId 'normal' $true ([pscustomobject][ordered]@{
-    analyzerVersion=1; javaVersion='test'; javaVendor='test'
+    analyzerVersion=1; renderer='winrt-pdf'
     sheets=@([ordered]@{ sheetName='Summary'; visualHash='long-path-hash'; status='ok' })
 })
 Assert-HistoryTest (Test-FileExistsCompat $longRenderPath) 'Long-path render record was not written.'
@@ -200,7 +200,7 @@ New-Item -ItemType Directory -Path $manualSnapshotDir -Force | Out-Null
 Write-JsonFile (Join-Path $manualSnapshotDir 'manifest.json') ([ordered]@{ schemaVersion=1; snapshotId=$manualSnapshotId; workbookId=$sourceId; relativePath='history-source.pdf'; sourceHash=$sourceHash; capturedAt=(New-NowIso); status='complete' })
 foreach ($manualVersionId in $manualVersionIds) {
     Write-RenderRecord 'ja' $sourceId $manualSnapshotId $manualVersionId 'normal' $true ([pscustomobject][ordered]@{
-        analyzerVersion=1; javaVersion='test'; javaVendor='test'
+        analyzerVersion=1; renderer='winrt-pdf'
         sheets=@([ordered]@{ sheetName='Summary'; visualHash='manual-hash'; status='ok' })
     })
     $manualContentDir = Get-ContentPdfVersionDir $workspace $sourceId $manualVersionId

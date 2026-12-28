@@ -1,138 +1,16 @@
-# Third-party dependency setup
+# PDF 実行環境の準備と修復
 
-ReportBinderには2種類の配布形態があります。
+配布版には Windows x64 用の Python と PDF.js が入っています。開発用の取得直後や破損時は、ネットワークに接続した環境で `app\tools\install-thirdparty.cmd` を実行します。修復後は PowerShell から `.\app\tools\verify-thirdparty.ps1` を実行してください。
 
-## GitHub取得直後
+## PDF の構造検査・分割・結合
 
-GitHubでは大容量の外部依存物を管理しません。最初に次を実行してください。
+[CPython 3.13.14](https://www.python.org/downloads/release/python-31314/) の `python-3.13.14-embed-amd64.zip` を取得します。
+SHA-256 が `90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907` と一致したときだけ `app/lib/python/` へ展開します。検証時には各ファイルの SHA-256 と一覧も確認します。
+同梱の `python.exe -B` で `app/tools/pdf_engine.py` を起動し、標準ライブラリだけを使います。`python313._pth` の `import site` は無効のままにしてください。
 
-```text
-ReportBinder\app\tools\install-thirdparty.cmd
-```
+## 描画とプレビュー
 
-またはPowerShellから実行します。
+Windows.Data.Pdf と Windows.Graphics.Imaging が必要です。C# のコンパイル結果は通常 `%LOCALAPPDATA%\ReportBinder\assembly-cache` に置きます。
+画面はブラウザ内蔵ビューアと PDF.js 5.7.284 を使用します。導入スクリプトは npm レジストリの `dist.integrity` で tarball の SHA-512 を照合し、Windows の tar.exe で本体、worker、LICENSE、cmaps、standard_fonts を展開します。ライセンスは `THIRD_PARTY_NOTICES.md` を参照してください。
 
-```powershell
-cd ReportBinder\app\tools
-.\install-thirdparty.ps1
-```
-
-既定実行では、次の4系統をすべて取得・検証・配置します。
-
-```text
-app\lib\pdfbox\pdfbox-app.jar
-app\web\pdfjs\pdf.min.mjs
-app\web\pdfjs\pdf.worker.min.mjs
-app\lib\java\bin\java.exe
-```
-
-## 検証内容
-
-### Apache PDFBox
-
-PDFBox 2.0.37の`pdfbox-app.jar`と公式SHA-512ファイルをApache配布元から取得し、
-`Get-FileHash -Algorithm SHA512`で一致を確認してから配置します。
-
-### PDF.js
-
-npmレジストリからpdfjs-dist 5.7.284のメタデータを取得し、
-`dist.integrity`（SHA-512 SRI）でパッケージtarballを検証します。
-検証済みtarballから次を展開します。
-
-```text
-build\pdf.min.mjs
-build\pdf.worker.min.mjs
-LICENSE
-```
-
-Windows 10/11に標準搭載される`tar.exe`を使用します。
-
-### Eclipse Temurin JRE
-
-Adoptium APIから最新のTemurin 17 GA / Windows x64 / HotSpot / JRE資産を取得します。
-APIが返すSHA-256とZIPを照合し、展開後に`java.exe -version`を実行します。
-実際に取得したリリース名、SemVer、SHA-256、取得元URLを次へ記録します。
-
-```text
-app\lib\java\JAVA_VERSION.txt
-```
-
-## Java取得オプション
-
-既定では、システムJavaが存在してもオフライン配布に使えるポータブルJREを取得します。
-
-```powershell
-# 既存ファイルを再取得・更新
-.\install-thirdparty.ps1 -Force
-
-# システムJavaがある場合はポータブルJREを取得しない
-.\install-thirdparty.ps1 -PreferSystemJava
-
-# Java取得を完全に省略
-.\install-thirdparty.ps1 -SkipJava
-```
-
-`-PreferSystemJava`または`-SkipJava`を使用した状態では、オフライン完結版を作成できない場合があります。
-
-## 依存物の単独検証
-
-```powershell
-# PDFBoxとPDF.jsを確認
-.\verify-thirdparty.ps1 -RequirePdfJs
-
-# 実行可能なJavaも確認（ローカルまたはPATH）
-.\verify-thirdparty.ps1 -RequirePdfJs -RequireJava
-
-# オフライン完結版に必要なポータブルJREを確認
-.\verify-thirdparty.ps1 -RequirePdfJs -RequirePortableJava
-```
-
-検証では、必要ファイルの存在・最小サイズ・JAR内の必須クラス・バージョン記録・Java実行可否を確認します。
-
-## 配布ZIPの作成
-
-```powershell
-.\package-release.ps1
-```
-
-`package-release.ps1`は、オフライン完結版を作成する前に
-`app\lib\java\bin\java.exe`、`release`、`NOTICE`、`JAVA_VERSION.txt`が揃っていることを必須確認します。
-システムJavaだけではオフライン完結版を作成しません。
-
-## オンライン導入版
-
-オンライン導入版はポータブルJREを除外します。利用PCにJavaがない場合は、
-展開後に`install-thirdparty.cmd`を実行してください。
-
-## 手動配置
-
-### Apache PDFBox
-
-PDFBox 2.0.37の`pdfbox-app-2.0.37.jar`を取得し、公式SHA-512を確認したうえで次へ配置します。
-
-```text
-app\lib\pdfbox\pdfbox-app.jar
-```
-
-### PDF.js（V5では任意）
-
-V5の画面プレビューはblob URL + iframeによるブラウザ内蔵PDFビューアを使用するため、
-現行機能だけならPDF.jsは不要です。将来のPDF.jsベース視覚差分表示を見越して導入対象にしています。
-
-```text
-app\web\pdfjs\pdf.min.mjs
-app\web\pdfjs\pdf.worker.min.mjs
-```
-
-### Java Runtime
-
-Windows x64のJREを次の構成で配置します。
-
-```text
-app\lib\java\bin\java.exe
-```
-
-## ライセンス
-
-Apache PDFBox、PDF.js、Eclipse Temurinのライセンス・NOTICEを配布物へ含めてください。
-ReportBinder付属の情報は`THIRD_PARTY_NOTICES.md`を参照してください。
+暗号化、破損、未対応形式の原稿は登録できません。保護を解除するか、Edge で「PDF として印刷」してから登録してください。印刷し直すとリンクなどが失われる場合があります。

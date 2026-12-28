@@ -2,7 +2,7 @@
 
 # 提出用PDFの出力先パスの重なり（H-1）と、共有用フォルダーへのコピー
 # （/api/v2/outputs/publish-all の本体 Publish-DocumentPackAllPdfsToShared）を、
-# server.ps1 の実物の関数で確かめる。Java・Office は使わない。組版の代わりに、
+# server.ps1 の実物の関数で確かめる。Office は使わない。組版の代わりに、
 # 出力済みのPDFと出力状態を直接置き、入力スナップショットだけを差し替える。
 # あわせて、ページ構成の保存（Reorder-Pages）が不完全な並びを拒むこと（H-2）も見る。
 $ErrorActionPreference = 'Stop'
@@ -256,7 +256,7 @@ Assert-OutputTest ((Get-StructureFileStamp 'ja') -eq $stampBefore) 'An unchanged
 Assert-OutputTest (-not $numberingAgain.Contains('__noStructureWrite')) 'The __noStructureWrite marker leaked to the caller.'
 
 # ---- 作成中に原稿・入力が変わっても、作成開始時のスナップショットで最後まで作る ----------
-# 組版（Java）と入力スナップショットだけを差し替え、実物の Build-DocumentPackPdf と
+# 組版と入力スナップショットだけを差し替え、実物の Build-DocumentPackPdf と
 # Invoke-FinalBuildTransaction を通す。組版の最中に「変換し直し」を起こす（元の変換PDFを
 # 世代整理で消し、入力の指紋を変える）。以前はここで「PDF作成中に…変更されました」と失敗した。
 $midWorkspace = Get-WorkspacePath 'ja'
@@ -269,7 +269,6 @@ $Script:MidComposeHook = $null
 $Script:MidComposedSources = @()
 $realMidSnapshot = ${function:Get-FinalBuildInputSnapshot}
 $realMidScan = ${function:Scan-Updates}
-$realMidJava = ${function:Resolve-JavaExe}
 $realMidNative = ${function:Invoke-NativeCapture}
 $realMidAppRoot = $Script:AppRoot
 # 呼ばれた時点の変換PDFのサイズ・更新時刻を記録する。指紋は $Script:MidInputVersion で決める。
@@ -282,7 +281,6 @@ function Get-FinalBuildInputSnapshot($Structure, [string]$Language, [string]$Vol
     return [ordered]@{ language=$Language; packId=$PackId; volume=$Volume; pages=@(); manifestPages=@($entry); physicalPages=@(); document=[ordered]@{}; blockers=@(); itemCount=1; pageCount=1; projectId=''; outputFileName=$Script:MidOutputName; fingerprint=('fp|mid|' + $Script:MidInputVersion); fingerprintInput=[ordered]@{ pages=@($fpPage) } }
 }
 function Scan-Updates { return $null }
-function Resolve-JavaExe { return 'java' }
 # 組版の代わり: manifest が指す変換PDFを読んでつなげる。読む前に $Script:MidComposeHook を走らせる。
 function Invoke-NativeCapture([string]$FilePath, [string[]]$ArgumentList, [int]$TimeoutSeconds = 120) {
     $manifestArg = [string]$ArgumentList[[Array]::IndexOf($ArgumentList, '--manifest') + 1]
@@ -291,11 +289,11 @@ function Invoke-NativeCapture([string]$FilePath, [string[]]$ArgumentList, [int]$
     if ($null -ne $Script:MidComposeHook) { & $Script:MidComposeHook }
     $text = (@($Script:MidComposedSources | ForEach-Object { [IO.File]::ReadAllText($_) }) -join '|')
     [IO.File]::WriteAllText([string]$m.outputPdf, $text)
-    return [pscustomobject]@{ exitCode = 0; text = 'composed'; timedOut = $false }
+    return [pscustomobject]@{ exitCode = 0; text = '{"ok":true}'; timedOut = $false }
 }
 $fakeAppRoot = Join-Path $Script:LocalConfigRoot 'fake-app'
-New-Item -ItemType Directory -Path (Join-Path $fakeAppRoot 'lib\pdfbox') -Force | Out-Null
-foreach ($jar in @('ReportPdfComposer.jar','pdfbox-app.jar')) { [IO.File]::WriteAllText((Join-Path (Join-Path $fakeAppRoot 'lib\pdfbox') $jar), 'jar') }
+[void][IO.Directory]::CreateDirectory((Join-Path $fakeAppRoot 'lib\python'))
+[IO.File]::WriteAllText((Join-Path $fakeAppRoot 'lib\python\python.exe'), 'test stub')
 $Script:AppRoot = $fakeAppRoot
 $changedDuringBuildHook = { Remove-Item -LiteralPath $midPdf -Force; $Script:MidInputVersion = ('changed-' + [Guid]::NewGuid().ToString('N')) }
 function Get-InputCopyDirs { return @(Get-ChildItem -LiteralPath (Join-Path $midWorkspace 'state\tmp') -Directory -Filter 'final-inputs-*' -ErrorAction SilentlyContinue) }
@@ -385,7 +383,6 @@ try {
     $Script:AppRoot = $realMidAppRoot
     Set-Item Function:\Get-FinalBuildInputSnapshot $realMidSnapshot
     Set-Item Function:\Scan-Updates $realMidScan
-    Set-Item Function:\Resolve-JavaExe $realMidJava
     Set-Item Function:\Invoke-NativeCapture $realMidNative
 }
 

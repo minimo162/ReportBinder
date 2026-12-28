@@ -1,5 +1,7 @@
 # ReportBinder V5
 
+PDF 原稿の構造検査・分割・結合には同梱の Python 標準ライブラリと自作スクリプトを、描画・比較には Windows 標準の PDF 機能を使います。暗号化された PDF や非対応の PDF は登録できません。保護を解除するか、Edge で「PDF として印刷」してから登録してください。
+
 部署別のExcel・Word・PowerPoint・PDF原稿をページ単位のPDFへ変換し、必要な順番で1つ以上の提出用PDFへまとめるWindows向けツールです。
 
 V5では、用途ごとの「資料パック」を管理単位に、提出用PDFの鮮度判定、ページ順の復旧、複数PCからの同時更新、UI導線を全面的に改修しています。
@@ -22,11 +24,11 @@ Excel / Word / PowerPoint / PDF を混在できる汎用資料パックへの拡
 共有フォルダー用フォルダー作成.cmd
 ```
 
-開発用selfcheckにはログやキャッシュがないクリーンなリポジトリが必要なため、この作成処理からは分離しています。実際に配布するPDF.js、PDFBox、ポータブルJREと完成フォルダー構成を必ず検証した後、OneDrive同期の影響を受けない
+開発用selfcheckにはログやキャッシュがないクリーンなリポジトリが必要なため、この作成処理からは分離しています。実際に配布するPDF.js、Pythonと完成フォルダー構成を必ず検証した後、OneDrive同期の影響を受けない
 `%LOCALAPPDATA%\ReportBinder\release\ReportBinder_共有フォルダー用_yyyyMMdd_HHmmss`
 へ、共有フォルダーへそのままコピーできるオフライン完結版を作成し、作成先をエクスプローラーで開きます。
 
-作成物にはポータブルJRE、PDFBox、PDF.jsを含みます。一方、個人設定、ログ、キャッシュ、管理データ、出力PDF、GitHub設定、テストfixture、Javaビルドソース、パッケージ作成ファイル、移行用VBSは含めません。作成されたフォルダー全体を共有フォルダーへコピーしてください。
+作成物にはPython、PDF.jsを含みます。一方、個人設定、ログ、キャッシュ、管理データ、出力PDF、GitHub設定、テストfixture、パッケージ作成ファイル、移行用VBSは含めません。作成されたフォルダー全体を共有フォルダーへコピーしてください。
 
 PowerShellから作成先を指定する場合は次を実行します。作成先にReportBinderの元フォルダー配下は指定できません。OneDriveや共有フォルダーを指定してディレクトリ移動が拒否された場合は、内容コピー、完成物の再検証、失敗時削除へ自動的に切り替わります。
 
@@ -48,22 +50,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\app\tools\package-rele
 
 ### オフライン完結版
 
-`app\lib\java`を含みます。PDFBox、PDF.js、ポータブルJREを配置済みのため、社内ネットワークからの取得なしで利用できます。V5の通常プレビューはブラウザ内蔵PDFビューア、差分詳細はPDF.jsで表示中のページだけをブラウザ内描画・比較します。比較用PNGは作成しません。
+同梱の Python と PDF.js はネットワーク接続なしで利用できます。ブラウザ内蔵のビューアと PDF.js でプレビュー・差分を表示します。
 
 共有フォルダの起動入口は小さなバージョン情報だけを確認します。初回または更新時にアプリ一式を
 `%LOCALAPPDATA%\ReportBinder\runtime\versions\<version>` へコピーし、通常はローカル版の
-PowerShell、Web画面、Java、PDFBox、PDF.jsを使用します。更新がない起動では共有側の大量の
+PowerShell、Web画面、Python、PDF.jsを使用します。更新がない起動では共有側の大量の
 小ファイルを読み直しません。
 
 ### オンライン導入版
 
-`app\lib\java`を含みません。初回に次を実行します。
+この版にも Python と PDF.js を同梱します。ファイルが欠けている場合は次を実行して修復します。
 
 ```text
 app\tools\install-thirdparty.cmd
 ```
 
-システムJavaがない場合は、ポータブルJREも自動配置します。プロキシ等で取得できない場合は`docs\THIRD_PARTY_SETUP.md`を参照してください。
+取得元と検証方法は `docs/THIRD_PARTY_SETUP.md` を参照してください。
 
 ## 入力履歴・差分機能
 
@@ -205,7 +207,7 @@ workbook_<id>.lock または volume_<volume>_<category>.lock
     → 必要な短時間だけ structure.lock
 ```
 
-逆順は禁止です。Excel COM処理中やJava組版中は`structure.lock`を保持しません。
+逆順は禁止です。Excel COM処理中やPython組版中は`structure.lock`を保持しません。
 
 提出用PDFは組版開始時と完了時にfingerprintを再比較します。ページ順またはcontent-pdfが組版中に変わった場合、一時PDFを破棄し、既存の提出用PDFを差し替えません。
 
@@ -272,7 +274,7 @@ python app\tools\selfcheck.py
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\app\tools\ci-selfcheck.ps1
 ```
 
-同梱JREもjarのビルドも要らない速い門だけを回す場合（約2秒）:
+依存物の導入が不要な速い門だけを回す場合（約2秒）:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\app\tools\ci-selfcheck.ps1 -Scope Fast
@@ -321,4 +323,4 @@ app\tools\package-release.ps1 -OutputDir C:\Temp\ReportBinderRelease
 
 ## 第三者ソフトウェア
 
-同梱物・ライセンスは`THIRD_PARTY_NOTICES.md`を参照してください。オフライン版に含むJavaはEclipse Temurin 17.0.19+10で、GPLv2 with Classpath Exceptionの条件に従います。
+同梱物・ライセンスは `THIRD_PARTY_NOTICES.md` を参照してください。

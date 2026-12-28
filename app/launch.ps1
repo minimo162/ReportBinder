@@ -96,7 +96,7 @@ function Wait-BrowserHandoff($Process, $OpenedEvent) {
 
 # The shared launcher is intentionally thin. It reads one small version file, installs
 # that immutable app version under LocalAppData when necessary, then restarts this
-# launcher from the local copy. Heavy PowerShell, web, Java and PDFBox files are never
+# launcher from the local copy. Heavy PowerShell, web and Python files are never
 # loaded from SMB during normal startup.
 if (-not $LocalRuntime -and $script:RuntimeVersion -ne 'legacy') {
     $installMutex = $null

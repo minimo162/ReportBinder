@@ -1,27 +1,15 @@
-﻿# ASCII-only installer to avoid Windows PowerShell 5.1 codepage issues.
-# Downloads and verifies Apache PDFBox, Mozilla PDF.js, and a portable Eclipse Temurin JRE.
-param(
-  [string]$PdfBoxVersion = "2.0.37",
-  [string]$PdfJsVersion = "5.7.284",
-  [int]$TemurinFeatureVersion = 17,
-  [switch]$SkipBuild,
-  [switch]$PdfJsAssetsOnly,
-  [switch]$SkipJava,
-  [switch]$PreferSystemJava,
-  [switch]$Force
-)
-
+﻿# Verified Windows x64 runtime and viewer
+param([switch]$PdfJsAssetsOnly, [switch]$Force)
+$PdfJsVersion = "5.7.284"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $ToolRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppRoot = [IO.Path]::GetFullPath((Join-Path $ToolRoot ".."))
-$PdfBoxDir = Join-Path $AppRoot "lib\pdfbox"
 $PdfJsDir = Join-Path $AppRoot "web\pdfjs"
-$JavaDir = Join-Path $AppRoot "lib\java"
-$DownloadDir = Join-Path $AppRoot "thirdparty-cache"
 
-New-Item -ItemType Directory -Force -Path $PdfBoxDir, $PdfJsDir, $DownloadDir | Out-Null
+$DownloadDir = Join-Path ([IO.Path]::GetTempPath()) ("rb-install-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $PdfJsDir, $DownloadDir | Out-Null
 
 function Save-Url {
   param(
@@ -82,23 +70,6 @@ function Verify-ExpectedHash {
   Write-Host "$Algorithm OK: $File"
 }
 
-function Verify-HashFile {
-  param(
-    [string]$File,
-    [string]$HashFile,
-    [ValidateSet("SHA256", "SHA512")]
-    [string]$Algorithm
-  )
-
-  $length = if ($Algorithm -eq "SHA256") { 64 } else { 128 }
-  $hashText = Get-Content -LiteralPath $HashFile -Raw
-  $match = [regex]::Match($hashText, "[A-Fa-f0-9]{" + $length + "}")
-  if (-not $match.Success) {
-    throw "$Algorithm value not found: $HashFile"
-  }
-  Verify-ExpectedHash -File $File -Algorithm $Algorithm -Expected $match.Value
-}
-
 function Verify-SriSha512 {
   param(
     [string]$File,
@@ -145,29 +116,6 @@ function Invoke-Native {
     throw "Native command failed ($exitCode): $FilePath $($Arguments -join ' ')`n$($output -join "`n")"
   }
   return ($output -join "`n")
-}
-
-function Install-PdfBox {
-  $pdfBoxFileName = "pdfbox-app-$PdfBoxVersion.jar"
-  $pdfBoxTemp = Join-Path $DownloadDir $pdfBoxFileName
-  $pdfBoxSha = "$pdfBoxTemp.sha512"
-  $pdfBoxFinal = Join-Path $PdfBoxDir "pdfbox-app.jar"
-
-  Save-Url -Urls @(
-    "https://dlcdn.apache.org/pdfbox/$PdfBoxVersion/$pdfBoxFileName",
-    "https://downloads.apache.org/pdfbox/$PdfBoxVersion/$pdfBoxFileName",
-    "https://archive.apache.org/dist/pdfbox/$PdfBoxVersion/$pdfBoxFileName"
-  ) -Destination $pdfBoxTemp
-
-  Save-Url -Urls @(
-    "https://downloads.apache.org/pdfbox/$PdfBoxVersion/$pdfBoxFileName.sha512",
-    "https://archive.apache.org/dist/pdfbox/$PdfBoxVersion/$pdfBoxFileName.sha512"
-  ) -Destination $pdfBoxSha
-
-  Verify-HashFile -File $pdfBoxTemp -HashFile $pdfBoxSha -Algorithm SHA512
-  Copy-Item -LiteralPath $pdfBoxTemp -Destination $pdfBoxFinal -Force
-  Set-Content -LiteralPath (Join-Path $PdfBoxDir "PDFBOX_VERSION.txt") `
-    -Value "Apache PDFBox $PdfBoxVersion`npdfbox-app.jar copied from $pdfBoxFileName`nSHA-512 verified" -Encoding UTF8
 }
 
 function Install-PdfJs {
@@ -241,144 +189,11 @@ function Install-PdfJs {
     -Value "Mozilla PDF.js / pdfjs-dist $PdfJsVersion`nSource: verified npm package tarball`nFiles: pdf.min.mjs, pdf.worker.min.mjs" -Encoding UTF8
 }
 
-function Install-PortableJava {
-  if ($SkipJava) {
-    Write-Host "Java runtime install skipped by -SkipJava."
-    return $false
-  }
-
-  $localJava = Join-Path $JavaDir "bin\java.exe"
-  if ((Test-Path -LiteralPath $localJava) -and -not $Force) {
-    Write-Host "Portable Java runtime: already present at $localJava"
-    return $true
-  }
-
-  if ($PreferSystemJava -and -not $Force) {
-    $systemJava = Get-Command java.exe -ErrorAction SilentlyContinue
-    if (-not $systemJava) { $systemJava = Get-Command java -ErrorAction SilentlyContinue }
-    if ($systemJava) {
-      Write-Host "System Java selected by -PreferSystemJava: $($systemJava.Source)"
-      return $false
-    }
-  }
-
-  Write-Host "Downloading the latest portable Eclipse Temurin JRE $TemurinFeatureVersion GA for Windows x64..."
-  $metadataUrl = "https://api.adoptium.net/v3/assets/latest/$TemurinFeatureVersion/hotspot?architecture=x64&heap_size=normal&image_type=jre&jvm_impl=hotspot&os=windows&project=jdk&vendor=eclipse"
-  $assets = @(Get-Json -Url $metadataUrl)
-  $asset = @($assets | Where-Object {
-    $_.binary -and $_.binary.package -and
-    -not [string]::IsNullOrWhiteSpace([string]$_.binary.package.link) -and
-    -not [string]::IsNullOrWhiteSpace([string]$_.binary.package.checksum)
-  } | Select-Object -First 1)
-
-  if ($asset.Count -eq 0) {
-    throw "Adoptium API did not return a Windows x64 JRE asset for Java $TemurinFeatureVersion."
-  }
-
-  $package = $asset[0].binary.package
-  $releaseName = [string]$asset[0].release_name
-  $semver = [string]$asset[0].version.semver
-  $downloadUrl = [string]$package.link
-  $checksum = [string]$package.checksum
-  $jreZip = Join-Path $DownloadDir ("temurin-jre-" + $TemurinFeatureVersion + "-windows-x64.zip")
-
-  Save-Url -Urls @($downloadUrl) -Destination $jreZip
-  Verify-ExpectedHash -File $jreZip -Algorithm SHA256 -Expected $checksum
-
-  $extractTmp = Join-Path $DownloadDir ("temurin-jre-extract-" + [Guid]::NewGuid().ToString("N"))
-  New-Item -ItemType Directory -Force -Path $extractTmp | Out-Null
-  try {
-    Expand-Archive -LiteralPath $jreZip -DestinationPath $extractTmp -Force
-    $javaExe = @(Get-ChildItem -LiteralPath $extractTmp -Filter java.exe -Recurse -File |
-      Where-Object { $_.FullName -match "[\\/]bin[\\/]java\.exe$" } |
-      Sort-Object FullName |
-      Select-Object -First 1)
-
-    if ($javaExe.Count -eq 0) {
-      throw "Portable Java archive did not contain bin\java.exe."
-    }
-
-    $runtimeRoot = Split-Path -Parent (Split-Path -Parent $javaExe[0].FullName)
-    if (Test-Path -LiteralPath $JavaDir) {
-      Remove-Item -LiteralPath $JavaDir -Recurse -Force
-    }
-    New-Item -ItemType Directory -Force -Path $JavaDir | Out-Null
-    Copy-Item -Path (Join-Path $runtimeRoot "*") -Destination $JavaDir -Recurse -Force
-
-    if (-not (Test-Path -LiteralPath $localJava)) {
-      throw "java.exe was not found after extraction: $localJava"
-    }
-
-    $versionOutput = Invoke-Native -FilePath $localJava -Arguments @("-version")
-    $info = @(
-      "Eclipse Temurin portable JRE installed by ReportBinder",
-      "Release: $releaseName",
-      "SemVer: $semver",
-      "Feature version: $TemurinFeatureVersion",
-      "Platform: Windows x64 / HotSpot / JRE",
-      "SHA-256: $checksum",
-      "Source: $downloadUrl",
-      "java -version:",
-      $versionOutput
-    ) -join "`r`n"
-    Set-Content -LiteralPath (Join-Path $JavaDir "JAVA_VERSION.txt") -Value $info -Encoding UTF8
-    Write-Host "Portable Java runtime installed: $localJava"
-  } finally {
-    Remove-Item -LiteralPath $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
-  }
-
-  return $true
+if (!$PdfJsAssetsOnly) {
+  $archive = Join-Path $DownloadDir 'python.zip'
+  Save-Url -Urls @('https://www.python.org/ftp/python/3.13.14/python-3.13.14-embed-amd64.zip') -Destination $archive
+  Verify-ExpectedHash $archive SHA256 '90B4E5B9898B72D744650524BFF92377C367F44BD5FBD09E3148656C080AD907'
+  Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $AppRoot 'lib\python') -Force
 }
-
-if ($PdfJsAssetsOnly) {
-  Install-PdfJs
-  & (Join-Path $ToolRoot "verify-thirdparty.ps1") -RequirePdfJs
-  return
-}
-
-Install-PdfBox
 Install-PdfJs
-$portableJavaInstalled = Install-PortableJava
-
-Write-Host ""
-Write-Host "Third-party files installed and verified."
-Write-Host "PDFBox: $(Join-Path $PdfBoxDir 'pdfbox-app.jar')"
-Write-Host "PDF.js: $PdfJsDir"
-if ($portableJavaInstalled) {
-  Write-Host "Java: $(Join-Path $JavaDir 'bin\java.exe')"
-} elseif ($SkipJava) {
-  Write-Host "Java: skipped"
-} else {
-  Write-Host "Java: system runtime selected"
-}
-
-if (-not $SkipBuild) {
-  $build = Join-Path $PdfBoxDir "build.ps1"
-  $composerJar = Join-Path $PdfBoxDir "ReportPdfComposer.jar"
-
-  if (Test-Path -LiteralPath $composerJar) {
-    Write-Host "ReportPdfComposer.jar: already present. Build is skipped."
-    Write-Host "To rebuild it from source, install OpenJDK/JDK and run app\lib\pdfbox\build.ps1."
-  } elseif (Get-Command javac -ErrorAction SilentlyContinue) {
-    Write-Host ""
-    Write-Host "Building ReportPdfComposer.jar..."
-    & $build
-    if ($LASTEXITCODE -ne 0) { throw "ReportPdfComposer.jar build failed." }
-  } else {
-    throw "javac was not found and ReportPdfComposer.jar is not present. Restore the tracked JAR or install a JDK and run app\lib\pdfbox\build.ps1."
-  }
-}
-
-$verify = Join-Path $ToolRoot "verify-thirdparty.ps1"
-if (-not (Test-Path -LiteralPath $verify)) {
-  throw "Dependency verification script is missing: $verify"
-}
-
-if ($SkipJava) {
-  & $verify -RequirePdfJs
-} elseif ($PreferSystemJava -and -not $portableJavaInstalled) {
-  & $verify -RequirePdfJs -RequireJava
-} else {
-  & $verify -RequirePdfJs -RequirePortableJava
-}
-if ($LASTEXITCODE -ne 0) { throw "Third-party dependency verification failed." }
+& (Join-Path $ToolRoot 'verify-thirdparty.ps1') -RequirePdfJs

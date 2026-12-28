@@ -30,7 +30,7 @@ function New-CustomPackTestPdf([string]$Path, [int]$LineCount) {
     $textPath = [IO.Path]::ChangeExtension($Path, '.txt')
     $lines = @(1..$LineCount | ForEach-Object { "Cross-department report line $_ | Amount $_ | Status OK" })
     [IO.File]::WriteAllLines($textPath, $lines, (New-Object Text.UTF8Encoding($false)))
-    $run = Invoke-NativeCapture (Resolve-JavaExe) @('-jar', (Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'), 'TextToPDF', '-standardFont', 'Helvetica', '-fontSize', '12', $Path, $textPath)
+    $run = Invoke-NativeCapture (Get-Command python.exe).Source @('-B',(Join-Path $Script:AppRoot 'tools\final-composition-selfcheck.py'),'--fixture',$textPath,$Path)
     if ([int]$run.exitCode -ne 0) { throw "Test PDF creation failed: $($run.text)" }
 }
 

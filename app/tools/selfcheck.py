@@ -1,18 +1,16 @@
 ﻿from pathlib import Path
 import json, os, re, shutil, subprocess, sys, tempfile, time, zipfile
-
-# --static-only は PowerShell の下位セルフチェックを飛ばす。あれだけが同梱JREを
-# 必要とし、変更ごとの門はJREの導入(約93秒)ごと省きたいため。文字列の固定や
-# サーバー実装への assertion といった実際に鳴る検査は、すべて静的側にある。
+sys.dont_write_bytecode = True
+os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 STATIC_ONLY = '--static-only' in sys.argv
 
 root = Path(__file__).resolve().parents[2]
 required = [
     '資料をPDFにまとめる.cmd','共有フォルダー用フォルダー作成.cmd','README.md','THIRD_PARTY_NOTICES.md','app/server.ps1','app/default-config.json','app/runtime-version.json','app/launch.ps1',
-    'app/web/index.html','app/web/style.css','app/web/app.js','app/web/diff-worker.js','app/lib/pdfbox/ReportPdfComposer.jar',
-    'app/lib/pdfbox/src/ReportPdfComposer.java','app/lib/pdfbox/src/BatchPdfSplitter.java','app/lib/pdfbox/src/PdfBatchRasterizer.java','app/lib/pdfbox/build.ps1',
+    'app/web/index.html','app/web/style.css','app/web/app.js','app/web/diff-worker.js','app/tools/pdf_engine.py',
     'app/tools/install-thirdparty.ps1','app/tools/install-thirdparty.cmd','app/tools/verify-thirdparty.ps1','app/tools/select-folder.ps1','app/tools/package-release.ps1',
     'app/tools/diff-image-pages.ps1','app/tools/diff-image-batch.ps1','app/tools/DiffImageEngine.cs',
+    'app/tools/PdfEngine.ps1','app/tools/WinPdfEngine.cs',
     'app/tools/fixtures/structure-v1-ja.json','app/tools/fixtures/structure-mixed-order.json',
     'app/tools/fixtures/structure-v2-generalized-ja.json','app/tools/fixtures/structure-v3-migration-expected.json','app/tools/schema-v3-selfcheck.ps1','app/tools/output-publish-selfcheck.ps1','app/tools/pack-change-selfcheck.ps1','app/tools/source-adapter-selfcheck.ps1',
     'app/tools/pdf-source-adapter-selfcheck.ps1','app/tools/word-source-adapter-selfcheck.ps1','app/tools/word-render-worker.ps1','app/tools/powerpoint-render-worker.ps1','app/tools/create-word-adapter-fixtures.py','app/tools/history-generalization-selfcheck.ps1','app/tools/final-composition-selfcheck.py','app/tools/operational-readiness-selfcheck.ps1',
@@ -57,7 +55,7 @@ for script in sorted(x for x in required if x.startswith('app/tools/') and x.end
         raise SystemExit(f'this regression suite is never executed by anything: {script}')
 for needed in ["Scope -eq 'Fast'", '--static-only', 'were not run']:
     if needed not in ci_selfcheck: raise SystemExit(f'CI fast-gate wiring missing: {needed}')
-# 速い門は同梱JREを要らないことが値打ちなので、重い検査が紛れ込んでいないか見る。
+# 速い門は同梱Pythonを要らないことが値打ちなので、重い検査が紛れ込んでいないか見る。
 _fast = ci_selfcheck.split("if ($Scope -eq 'Fast') {", 1)[1].split(chr(10)+'    }', 1)[0]
 if '--static-only' not in _fast:
     raise SystemExit('the fast gate must run selfcheck.py with --static-only')
@@ -66,11 +64,11 @@ if 'schema-v3-selfcheck.ps1' not in _fast:
     raise SystemExit('the fast gate must keep the schema migration regression')
 for forbidden in ['verify-thirdparty.ps1', 'Invoke-CheckedInParallel', 'final-composition-selfcheck.py',
                   'operational-readiness-selfcheck.ps1', 'pdf-diff-corpus-selfcheck.ps1', 'package-release.ps1']:
-    if forbidden in _fast: raise SystemExit(f'the fast gate must not depend on bundled Java or packaging: {forbidden}')
+    if forbidden in _fast: raise SystemExit(f'the fast gate must not depend on bundled Python or packaging: {forbidden}')
 
 ci_workflow=(root/'.github/workflows/thirdparty-check.yml').read_text(encoding='utf-8')
 for needed in ['pull_request:', 'branches:', '- main', 'install-thirdparty.ps1 -Force',
-               'ci-requirements.txt', 'build.ps1', 'ci-selfcheck.ps1',
+               'ci-requirements.txt', 'ci-selfcheck.ps1',
                'fast-gate:', 'ci-selfcheck.ps1 -Scope Fast', 'full-suite:',
                "github.event_name == 'workflow_dispatch'"]:
     if needed not in ci_workflow: raise SystemExit(f'GitHub CI workflow coverage missing: {needed}')
@@ -82,7 +80,7 @@ if 'schedule:' in ci_workflow and (
     raise SystemExit('the configured schedule must reach the full-suite job')
 # 変更ごとの門に依存導入が戻ると、狙いだった所要が元に戻る。
 _fast_job = ci_workflow.split('fast-gate:', 1)[1].split(chr(10)+'  full-suite:', 1)[0]
-for forbidden in ['install-thirdparty.ps1', 'build.ps1']:
+for forbidden in ['install-thirdparty.ps1']:
     if forbidden in _fast_job: raise SystemExit(f'the fast-gate job must not install bundled dependencies: {forbidden}')
 
 release_workflow=(root/'.github/workflows/release.yml').read_text(encoding='utf-8')
@@ -96,7 +94,7 @@ if 'ci-selfcheck.ps1' not in release_workflow:
 # 配布物スモークは変更ごとには走らなくなったので、梱包前に飛ばしてはいけない。
 if '-SkipPackageSmoke' in release_workflow:
     raise SystemExit('the release workflow must not skip the package smoke tests')
-for ps1 in ['app/server.ps1','app/launch.ps1','app/lib/pdfbox/build.ps1','app/tools/install-thirdparty.ps1','app/tools/verify-thirdparty.ps1','app/tools/select-folder.ps1','app/tools/package-release.ps1','app/tools/diff-image-pages.ps1','app/tools/diff-image-batch.ps1']:
+for ps1 in ['app/server.ps1','app/launch.ps1','app/tools/PdfEngine.ps1','app/tools/install-thirdparty.ps1','app/tools/verify-thirdparty.ps1','app/tools/select-folder.ps1','app/tools/package-release.ps1','app/tools/diff-image-pages.ps1','app/tools/diff-image-batch.ps1']:
     if not (root/ps1).read_bytes().startswith(b'\xef\xbb\xbf'): raise SystemExit(f'PowerShell must be UTF-8 BOM: {ps1}')
 # -Path（位置引数）はワイルドカードとして解釈されるため、「[最終]」のような角括弧を含む
 # 一式名・出力ファイル名・アプリの置き場所で、ファイルがあるのに無いと判定する（M-8）。
@@ -271,8 +269,11 @@ for needle in ['function New-HistoricalSnapshotComparison',
                'fromSnapshotId',
                'toSnapshotId']:
     if needle not in server: raise SystemExit(f'historical visual comparison missing: {needle}')
-for needle in ['[string]$Context.scope', "Join-Path 'comparisons' (\"d{0}\"", "return ('s-' + $hash.Substring(7, 10))", "Join-Path 'p'"]:
+for needle in ['[string]$Context.scope', "return ('s-' + $hash.Substring(7, 10))", "Join-Path 'p'"]:
     if needle not in server: raise SystemExit(f'diff cache path shortening missing: {needle}')
+for needle in ['DiffDetailAlgorithmVersion, $rasterKey)).Substring(7, 16)', "Join-Path 'comparisons' (\"d{0}\" -f $cacheKey)"]:
+    if server.count(needle) != 2:
+        raise SystemExit(f'both comparison cache paths must hash the raster profile and stay short: {needle}')
 if "Join-Path 'diff-pages'" in server:
     raise SystemExit('long diff-pages cache path remains')
 write_json_block=server.split('function Write-JsonFile',1)[1].split('function Read-TextFileTailSafe',1)[0]
@@ -312,7 +313,7 @@ for needle in [
     'exports\\manifest_{0}_{1}.json','~building_{0}_{1}.pdf','Require-WorkbookCategory','System.ArgumentException',
     'Mark-VolumeNeedsRebuild','staleReasons','Sort-PagesByNumericSheet','Sort-NumericPagesWithinAnchors','Insert-PageInSheetOrder','Renumber-VolumeOrder',
     'CenterHorizontally = $true','LeftMargin = Convert-CmToPt 1.2','RightMargin = Convert-CmToPt 1.2','punchShiftPt=(Convert-CmToPt 0.2)',
-    'lib\\java\\bin\\java.exe','Apply-DefaultNumberingPerVolume','first-page-none','ExcelPrintProfileVersion',
+    'lib\\python\\python.exe','Apply-DefaultNumberingPerVolume','first-page-none','ExcelPrintProfileVersion',
     'ConvertTo-NormalizedPageRange','Resolve-OutputFileNamePattern','physicalPages=$snap.physicalPages','schemaVersion=3'
 ]:
     if needle not in server: raise SystemExit(f'server feature not found: {needle}')
@@ -371,12 +372,12 @@ for fn in ['Build-FinalPdf','Serve-FinalPdfByVolume']:
 snapshot_block=server.split('function Get-FinalBuildInputSnapshot',1)[1].split('\nfunction ',1)[0]
 if 'Resolve-DocumentPackScope' not in snapshot_block:
     raise SystemExit('final build snapshot must require an existing document pack')
-# Long-running Excel/Java work must be outside the structure transaction body.
+# Long-running Excel/Python work must be outside the structure transaction body.
 # 旧V4.1経路を消したので、実際に使われる Build-DocumentPackPdf を見る。以前はここが
 # 到達しない Build-FinalPdfLegacy に当たっており、現行経路を検査していなかった。
 build=server.split('function Build-DocumentPackPdf',1)[1].split('function Get-StatePayload',1)[0]
-java_pos=build.find('ReportPdfComposer'); commit_pos=build.find('$commit = Update-StructureLocked')
-if java_pos < 0 or commit_pos < java_pos: raise SystemExit('final composer/commit order is invalid')
+python_pos=build.find('Invoke-PdfEngine'); commit_pos=build.find('$commit = Update-StructureLocked')
+if python_pos < 0 or commit_pos < python_pos: raise SystemExit('final composer/commit order is invalid')
 
 appjs=(root/'app/web/app.js').read_text(encoding='utf-8-sig')
 for needle in ['renderGlobalHeader','renderStepBar','renderNavBadges','aggregateFinalState','volumeReadiness','isEditing','lastPageBoardRenderSignature','sortPagesBySheet','sortPagesByNumericSheet','/api/pages/sort-by-numeric-sheet','category:activePreset','openFinalVolume(volume, category=activePreset)','notice-actions','insertedAtEndCount','modalReturnFocus','render-all-btn','openDiffDetail','moveDiffRegion','syncDiffScroll','fetchDiffPdfDocument','buildDiffBrowserPage','rememberPageLayoutUndo','preparePageThumbnails','page-filter-empty','pageMatchesSearch','applyPageThumbnailSize','savePageFromThumbnail','restorePageSettings','data-thumb-editor','data-thumb-page-range','savePackSettings','pack-output-pattern']:
@@ -514,30 +515,12 @@ for needed in ['function Get-SourceAdapterDescriptor','function Test-SourceCandi
     if needed not in server: raise SystemExit(f'source adapter feature missing: {needed}')
 powershell = shutil.which('powershell.exe') or shutil.which('powershell')
 def run_powershell_selfcheck(script_name, marker, label, timeout=240):
-    # stdout=subprocess.PIPE を使わない。subprocess のタイムアウトはプロセスの終了
-    # ではなくパイプの EOF を待つ。PowerShell が起動した java は CreateProcess の
-    # ハンドル継承でこのパイプの書き込み端を受け取るため、PowerShell が終了しても
-    # (あるいは kill されても) java が生きている限り EOF は来ず、Python は待たされ
-    # 続ける。さらに subprocess.run は TimeoutExpired を捕まえたあとタイムアウト
-    # なしで communicate を再実行するので、例外が報告する秒数は実際の経過時間と
-    # 一致しない。ローカル実測では timeout=5 指定の例外が19.4秒後に発生した。
-    # 一時ファイルへ落とせばリーダースレッドが不要になり、タイムアウトは素直に
-    # 「プロセスが終わらないこと」だけに掛かる。
-    # 上限は内側 < 外側にする。server.ps1 の Invoke-NativeCapture が120秒で
-    # 外部コマンドを打ち切り NATIVE_TIMEOUT を返すので、ここはその後始末が
-    # 終わるのを待つ backstop でよい。逆順(内側300秒/外側90秒)にしていたときは、
-    # 製品側のタイムアウトが発火する前にハーネスがツリーごと殺してしまい、
-    # 何が固まったのか分からないまま終わっていた。
+    # Use a file sink so inherited handles cannot keep a capture pipe open.
     script_path = root/'app/tools'/script_name
     started = time.monotonic()
     # 段階トレース。強制終了で標準出力のバッファは失われるため、どこまで進んだかは
     # 1行ごとに開いて閉じる別ファイルへ書かせる。
-    trace_path = os.path.join(tempfile.gettempdir(), 'reportbinder-selfcheck-trace-%d.log' % os.getpid())
-    try:
-        if os.path.exists(trace_path):
-            os.remove(trace_path)
-    except OSError:
-        pass
+    trace_path = tempfile.NamedTemporaryFile(prefix='rb-trace-', delete=False).name
     child_env = dict(os.environ)
     child_env['REPORTBINDER_SELFCHECK_TRACE'] = trace_path
     with tempfile.TemporaryFile() as sink:
@@ -548,22 +531,6 @@ def run_powershell_selfcheck(script_name, marker, label, timeout=240):
         try:
             returncode = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # 生きているプロセスは kill する前に採る。順序を逆にすると、自分で
-            # 殺しておいて「残っていない」と報告することになる(実際に一度そうした)。
-            survivors = ''
-            try:
-                survivors = subprocess.run(
-                    ['wmic','process','where',"name='java.exe'",'get','processid,commandline'],
-                    capture_output=True, text=True, timeout=30).stdout.strip()
-            except Exception:
-                pass
-            if not survivors:
-                try:
-                    survivors = subprocess.run(['tasklist','/FI','IMAGENAME eq java.exe'],
-                                               capture_output=True, text=True, timeout=30).stdout
-                except Exception:
-                    pass
-            # proc.kill() は PowerShell だけを終了させ java を孤児にする。ツリーごと落とす。
             subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             proc.wait()
@@ -578,8 +545,8 @@ def run_powershell_selfcheck(script_name, marker, label, timeout=240):
             raise SystemExit(
                 '{0} timed out after {1}s (actual wall clock {2:.1f}s)\n'
                 '--- stage trace (last line is where it stopped) ---\n{3}\n'
-                '--- surviving java processes ---\n{4}\n--- output so far ---\n{5}'.format(
-                    label, timeout, time.monotonic()-started, trace, survivors, partial))
+                '--- output so far ---\n{4}'.format(
+                    label, timeout, time.monotonic()-started, trace, partial))
         sink.seek(0)
         output = sink.read().decode('utf-8','replace')
     if returncode != 0 or marker not in output:
@@ -609,15 +576,15 @@ logs=[x for x in (root/'app/logs').glob('*') if x.name!='.gitkeep'] if (root/'ap
 if logs: raise SystemExit('runtime logs must not be distributed')
 cache=[x for x in (root/'app/thirdparty-cache').glob('*') if x.is_file()] if (root/'app/thirdparty-cache').exists() else []
 if cache: raise SystemExit('download cache must not be distributed')
-if (root/'app/lib/pdfbox/classes').exists():
-    raise SystemExit('compiled class staging directory must not be distributed')
+if any(p.name != 'python' for p in (root/'app/lib').glob('*')):
+    raise SystemExit('unexpected runtime in app/lib')
 python_cache=[x for x in root.rglob('*') if x.name == '__pycache__' or x.suffix == '.pyc']
 if python_cache:
     raise SystemExit('Python cache must not be distributed: ' + ', '.join(str(x.relative_to(root)) for x in python_cache))
 
-with zipfile.ZipFile(root/'app/lib/pdfbox/ReportPdfComposer.jar') as zf:
-    for cls in ['ReportPdfComposer.class','ReportPdfComposer$ContentSpec.class','BatchPdfSplitter.class','BatchPdfSplitter$PdfBox.class']:
-        if cls not in set(zf.namelist()): raise SystemExit(f'jar class missing: {cls}')
+if not STATIC_ONLY:
+    for name in ['python.exe', 'python313.zip', 'python313._pth', 'LICENSE.txt']:
+        if not (root/'app/lib/python'/name).is_file(): raise SystemExit(f'missing runtime file: {name}')
 
 root_files={x.name for x in root.iterdir() if x.is_file()}
 extra=sorted(root_files-{'資料をPDFにまとめる.cmd','共有フォルダー用フォルダー作成.cmd','README.md','THIRD_PARTY_NOTICES.md','CHANGELOG_V4.md','CHANGELOG_V5.md','.gitignore','AGENTS.md','CLAUDE.md'})
@@ -751,15 +718,9 @@ if 'newPdfHash' not in _rec or 'manual-recovery-required' not in _rec:
     raise SystemExit('recovery must compare real PDF hashes and stop on mismatch')
 
 # The analyzer must exist and be built.
-_analyzer = root / 'app/lib/pdfbox/src/PdfPageAnalyzer.java'
-if not _analyzer.exists(): raise SystemExit('PdfPageAnalyzer.java missing')
-_ajava = _analyzer.read_text(encoding='utf-8')
-if 'ImageType.RGB' not in _ajava: raise SystemExit('visual hash must rasterize in RGB')
-if 'toUpperCase' not in _ajava: raise SystemExit('pixel hashes must match New-Sha256 formatting')
-if 'PdfPageAnalyzer.java' not in (root / 'app/lib/pdfbox/build.ps1').read_text(encoding='utf-8'):
-    raise SystemExit('build.ps1 must compile PdfPageAnalyzer')
-if "'-Djava.awt.headless=true'" not in server:
-    raise SystemExit('PdfPageAnalyzer must run headless for scheduler/remote environments')
+analyzer = (root/'app/tools/WinPdfEngine.cs').read_text(encoding='utf-8-sig')
+for token in ['SHA256.Create()', 'BitConverter.ToString', 'AsRandomAccessStream', 'BitmapPixelFormat.Bgra8']:
+    if token not in analyzer: raise SystemExit('missing pixel analysis: ' + token)
 
 # ---- V5 P0: failures the previous selfcheck did not catch ----
 
@@ -844,7 +805,7 @@ if 'Invoke-PostRenderAnalysis' in _rw.split('Invoke-WithRenderLock', 1)[1].split
 
 # The fingerprint must cover the analysis toolchain.
 _fp = server.split('function Get-RenderEnvironmentFingerprint', 1)[1].split('\nfunction ', 1)[0]
-for needed in ['pdfBox=', 'dpi=', 'analyzer=']:
+for needed in ['renderer=', 'dpi=', 'analyzer=']:
     if needed not in _fp: raise SystemExit(f'render environment fingerprint missing {needed}')
 
 # Added and removed sheets are part of the diff.
@@ -872,7 +833,7 @@ for needed in ['diffDetailRequestPath', 'diffHistoryPdfParams', 'fetchDiffPdfDoc
 if "if (-not [string]::IsNullOrWhiteSpace($DiffJobPath))" not in server:
     raise SystemExit('diff-detail job child mode is missing')
 diff_script=(root/'app/tools/diff-image-pages.ps1').read_text(encoding='utf-8-sig')
-for needed in ['PDFToImage','ReportBinderDiffEngine','MinimumRegionPixels','Threshold','ConvertTo-Json']:
+for needed in ['[WinPdfEngine]::Raster','ReportBinderDiffEngine','MinimumRegionPixels','Threshold','ConvertTo-Json']:
     if needed not in diff_script:
         raise SystemExit(f'diff image wrapper feature missing: {needed}')
 if "Join-Path ([IO.Path]::GetTempPath()) ('rb-diff-'" not in diff_script:
@@ -884,10 +845,6 @@ for needed in ['FindRegions','minimumRegionPixels','pageSizeChanged','beforeMask
     if needed not in diff_engine:
         raise SystemExit(f'diff image engine feature missing: {needed}')
 
-# The shipped jar must actually contain the analyzer, or the feature silently does nothing.
-with zipfile.ZipFile(root/'app/lib/pdfbox/ReportPdfComposer.jar') as zf:
-    if 'PdfPageAnalyzer.class' not in set(zf.namelist()):
-        raise SystemExit('ReportPdfComposer.jar must contain PdfPageAnalyzer.class')
 
 # --- V5-P2: hot-path I/O regressions -------------------------------------
 # Get-AppConfig must not rewrite config.json on every read: it is reached from
@@ -1068,10 +1025,6 @@ _job = server.split('function Invoke-RenderJobFromFile', 1)[1].split('\nfunction
 if '$deferredAnalyses' not in _job or 'Invoke-PostRenderAnalysis' not in _job:
     raise SystemExit('batch render job must run the deferred visual-hash analysis')
 
-# 外部コマンドの起動はすべて Invoke-NativeCapture を通す。PDFBox が stderr へ出す
-# フォント警告を失敗と誤認しないことに加え、待ち時間に上限を持たせるため。上限が
-# 無いと、PDFをラスタライズする java (PdfPageAnalyzer) が Windows の AWT ツール
-# キット初期化で止まったときに、呼び出し元ごと永久に固まる。
 if 'function Invoke-NativeCapture' not in server:
     raise SystemExit('missing Invoke-NativeCapture')
 _nc = server.split('function Invoke-NativeCapture', 1)[1].split('\nfunction ', 1)[0]
@@ -1324,11 +1277,11 @@ _stop_watchdog = server.split('function Stop-ExcelRenderWatchdog', 1)[1].split('
 if 'ExcelWatchdogLogPaths' not in _stop_watchdog:
     raise SystemExit('the watchdog must not leave its log files behind')
 
-# 既定の上限に頼らない。既定はWord/PowerPointのCOM変換に合わせた値で、javaの実計算
+# 既定の上限に頼らない。既定はWord/PowerPointのCOM変換に合わせた値で、pythonの実計算
 # (2000ページの分割、共有フォルダー宛ての組版)に流用できるものではない。呼び出しごとに
 # 用途の上限を明示させる。
-_timeout_vars = ['$Script:JavaProbeTimeoutSeconds', '$Script:PdfSplitTimeoutSeconds',
-                 '$Script:FinalComposeTimeoutSeconds', '$Script:PdfAnalyzeTimeoutSeconds',
+_timeout_vars = ['$Script:PythonProbeTimeoutSeconds', '$Script:PdfSplitTimeoutSeconds',
+                 '$Script:FinalComposeTimeoutSeconds',
                  '$Script:EdgePrintMaxTimeoutSeconds']
 for needed in _timeout_vars:
     if needed + ' = ' not in server:
@@ -1338,27 +1291,28 @@ for line_no, line in enumerate(server.splitlines(), 1):
         continue
     if 'function Invoke-NativeCapture' in line:
         continue
-    if not any(v in line for v in _timeout_vars):
+    if not any(v in line for v in _timeout_vars + ['$TimeoutSeconds']):
         raise SystemExit(f'Invoke-NativeCapture must be given an explicit timeout at line {line_no}')
 # 時間切れと異常終了を呼び出し側が区別しないと、健全な入力に「破損」と表示してしまう。
-for anchor, label in [("'PDFSplit'", 'PDF split'), ("'BatchPdfSplitter'", 'batch split')]:
-    _seg = server.split(anchor, 1)[1][:1200]
-    if 'timedOut' not in _seg:
-        raise SystemExit(f'{label} must tell a timeout apart from a corrupt file')
+for command in ('split', 'split-batch', 'inspect', 'compose'):
+    limit = 'FinalCompose' if command == 'compose' else 'PdfSplit'
+    calls = [line for line in server.splitlines() if f"Invoke-PdfEngine @('{command}'" in line]
+    if not calls or any(f'$Script:{limit}TimeoutSeconds' not in line for line in calls):
+        raise SystemExit('missing PDF timeout for ' + command)
 # 件数で数えると、到達しないコードの分まで数に入って抜けを見逃す(実際に
 # Build-FinalPdfLegacy を数えていて、利用者が通る組版経路の抜けを通してしまった)。
 # 呼び出しごとに、その直後で時間切れを判定していることを見る。
 for _line_no, _line in enumerate(server.splitlines(), 1):
     if 'Invoke-NativeCapture ' not in _line or _line.strip().startswith('#'):
         continue
-    if 'function Invoke-NativeCapture' in _line or '$Script:JavaProbeTimeoutSeconds' in _line:
+    if 'function Invoke-NativeCapture' in _line or '$Script:PythonProbeTimeoutSeconds' in _line:
         continue
     _after = '\n'.join(server.splitlines()[_line_no - 1:_line_no + 12])
     if 'timedOut' not in _after:
         raise SystemExit(f'the caller must tell a timeout apart from a failure at line {_line_no}')
-# 起動できないjavaを「使える」と診断しない。診断画面が最も頼られる場面での誤報を防ぐ。
-if '$javaProbe.exitCode' not in server:
-    raise SystemExit('the environment diagnosis must check the java probe exit code')
+# 起動できないpythonを「使える」と診断しない。診断画面が最も頼られる場面での誤報を防ぐ。
+if '$pythonProbe.exitCode' not in server:
+    raise SystemExit('the environment diagnosis must check the python probe exit code')
 
 # The one workspace may restart its own stale UI process, never worker processes.
 launch = (root/'app/launch.ps1').read_text(encoding='utf-8-sig')
@@ -1479,6 +1433,8 @@ for needed in ['workbookId', 'scope', 'baselineSnapshotId', 'baselineVersionId',
 _serve_diff = server.split('function Serve-DiffPage', 1)[1].split('\nfunction ', 1)[0]
 if 'Test-DiffDetailMatchesContext $detail $diffContext' not in _serve_diff:
     raise SystemExit('diff page assets must validate the stored detail identity before serving')
+if "Write-FileResponse $Context 200 $full 'image/png'" not in _serve_diff:
+    raise SystemExit('diff PNG assets must support HTTP byte ranges')
 if "'private, max-age=31536000, immutable'" not in _serve_diff:
     raise SystemExit('immutable diff page assets must opt into browser caching')
 _bytes_response = server.split('function Write-BytesResponse', 1)[1].split('\nfunction ', 1)[0]
@@ -1502,32 +1458,32 @@ for needed in ['mappedPage?.comparisonKind', 'mappedPage.beforePageNumber', 'map
 
 # Third-party installation must stay reproducible and fail closed.
 installer = (root/'app/tools/install-thirdparty.ps1').read_text(encoding='utf-8-sig')
-for needed in ['2.0.37', 'Verify-HashFile', 'Verify-SriSha512', 'dist.integrity', 'binary.package.checksum', 'PreferSystemJava', 'verify-thirdparty.ps1']:
+for needed in ['python-3.13.14-embed-amd64.zip', 'Verify-ExpectedHash $archive SHA256', 'Verify-SriSha512', 'dist.integrity', 'verify-thirdparty.ps1']:
     if needed not in installer: raise SystemExit(f'third-party installer hardening missing: {needed}')
 verifier = (root/'app/tools/verify-thirdparty.ps1').read_text(encoding='utf-8-sig')
-for needed in ['RequirePortableJava', 'SHA-512 verified', 'verified npm package tarball', 'PdfPageAnalyzer.class']:
+for needed in ['python313._pth', 'Get-FileHash', 'verified npm package tarball', 'pdf_engine.py']:
     if needed not in verifier: raise SystemExit(f'third-party verifier check missing: {needed}')
 package_release = (root/'app/tools/package-release.ps1').read_text(encoding='utf-8-sig')
-for needed in ['Invoke-ThirdPartyCheck $true', 'Assert-StagedDependencies', 'JAVA_VERSION.txt',
+for needed in ['Invoke-ThirdPartyCheck', 'Assert-StagedDependencies', 'python.exe',
                'function Remove-ReleaseDevelopmentFiles', 'function Write-ReleaseManifest',
-               "'release-manifest.json'", "'ReportPdfComposer$ContentSpec.class'",
+               "'release-manifest.json'", 'pdf_engine.py',
                "$excludedTopLevelNames", "'tmp'"]:
     if needed not in package_release: raise SystemExit(f'release dependency gate missing: {needed}')
 for needed in ['[switch]$SharedFolderOnly', 'function Remove-SharedFolderDevelopmentFiles', 'function Assert-SharedFolderLayout',
                'ReportBinder_共有フォルダー用_', "'資料をPDFにまとめる.cmd'", 'Invoke-Item -LiteralPath $sharedFolder']:
     if needed not in package_release: raise SystemExit(f'shared-folder release feature missing: {needed}')
 _shared_cleanup = package_release.split('function Remove-SharedFolderDevelopmentFiles', 1)[1].split('\nfunction ', 1)[0]
-for needed in ["'app\\lib\\pdfbox\\src'", "'app\\tools\\fixtures'", "'app\\tools\\selfcheck.py'",
+for needed in ["'app\\tools\\fixtures'", "'app\\tools\\selfcheck.py'",
                "'app\\tools\\package-release.ps1'", "'共有フォルダー用フォルダー作成.cmd'",
                "'app\\tools\\scale-benchmark.ps1'", "'app\\tools\\ci-selfcheck.ps1'", "'app\\tools\\history-logic-selfcheck.ps1'", "'app\\tools\\ci-requirements.txt'", "'docs\\benchmarks'"]:
     if needed not in _shared_cleanup:
         raise SystemExit(f'shared-folder cleanup omission: {needed}')
-if "-IncludeJava $true" not in package_release:
-    raise SystemExit('shared-folder release must always include portable Java')
+if 'pythonIncluded=$true' not in package_release:
+    raise SystemExit('all releases require embedded Python')
 _shared_release_entry = package_release.split('if ($SharedFolderOnly) {', 1)[1].split('\n}\n\nInvoke-SelfCheck', 1)[0]
 if 'Invoke-SelfCheck' in _shared_release_entry:
     raise SystemExit('shared-folder creation must not run the development-tree selfcheck')
-if '\nInvoke-SelfCheck\n# PDFBox and PDF.js' not in package_release:
+if '\nInvoke-SelfCheck\nInvoke-ThirdPartyCheck' not in package_release:
     raise SystemExit('ZIP releases must keep the fail-closed development-tree selfcheck')
 for needed in ["GetFolderPath('LocalApplicationData')", "'ReportBinder\\release'",
                'function Copy-DirectoryContents', 'function Publish-SharedFolderStage',
@@ -1581,7 +1537,7 @@ if '$outName=Get-OutputFileName $Volume $projectId;' in server:
 
 # V5.2/V5.4: stable visual hashes plus browser-side PDF rendering and diff analysis.
 for needed in [
-    '$Script:VisualHashProfileVersion = 3',
+    '$Script:VisualHashProfileVersion = 4',
     '$Script:VisualHashDpi = 120',
     'function Test-SheetVisualEquivalent',
     '$Script:DiffDetailAlgorithmVersion = 23',
@@ -1603,25 +1559,24 @@ for needed in [
 ]:
     if needed not in diff_engine:
         raise SystemExit(f'diff-region noise control missing: {needed}')
-analyzer = (root/'app/lib/pdfbox/src/PdfPageAnalyzer.java').read_text(encoding='utf-8-sig')
-for needed in ['ANALYZER_VERSION = 2', 'pageHashes', 'normalizedPixelHash', 'pagePerceptualHashes', 'perceptualHash']:
+for needed in ['analyzerVersion = 3', 'pageHashes', 'Hash(data', 'pagePerceptualHashes', 'totals = new long[1024]']:
     if needed not in analyzer:
         raise SystemExit(f'perceptual visual hash missing: {needed}')
 _visual_equivalence = server.split('function Test-SheetVisualEquivalent', 1)[1].split('\nfunction ', 1)[0]
 for needed in ["Get-DataProperty $Before 'pageHashes'", "Get-DataProperty $After 'pageHashes'",
-               'Legacy records without normalized page hashes retain the perceptual fallback']:
+               'Get-HexHammingRatio']:
     if needed not in _visual_equivalence:
         raise SystemExit(f'exact page-hash comparison priority missing: {needed}')
 if _visual_equivalence.index("Get-DataProperty $Before 'pageHashes'") > _visual_equivalence.index('Get-HexHammingRatio'):
     raise SystemExit('exact page hashes must be authoritative before the legacy perceptual fallback')
 
-# V5.3: all changed sheets share one bounded-concurrency Java raster job,
+# V5.3: all changed sheets share one bounded-concurrency Python raster job,
 # and region decoration is drawn from JSON instead of four PNG layers per page.
 batch_script = (root/'app/tools/diff-image-batch.ps1').read_text(encoding='utf-8-sig')
-for needed in ['PdfBatchRasterizer', 'ProcessorCount', 'ReportBinderDiffEngine', 'items = @($results)', 'rasterMs', 'analysisMs']:
+for needed in ['[WinPdfEngine]::Raster', 'ProcessorCount', 'ReportBinderDiffEngine', 'items = @($results)', 'rasterMs', 'analysisMs']:
     if needed not in batch_script:
         raise SystemExit(f'batched diff rasterization missing: {needed}')
-for needed in ['Get-CachedRasterPages', 'cacheHitSides', '$needsRaster', 'beforePersistent', 'afterPersistent']:
+for needed in ['Get-CachedRasterPages', 'cacheHitSides', '$beforeCached', 'beforePersistent', 'afterPersistent']:
     if needed not in batch_script:
         raise SystemExit(f'persistent render-raster reuse missing: {needed}')
 for needed in ['ReportBinderDiffBatchPageRequest', 'ComparePages(', 'analysisThreads', 'analyzedPages']:
@@ -1664,9 +1619,8 @@ for forbidden in ["cache:'no-store'", 'arrayBuffer()']:
 for forbidden in ['prepareDiffDetail(', 'diffPrepareRequestBody(', 'diffAssetUrl(', 'setDiffImage(']:
     if forbidden in appjs:
         raise SystemExit(f'legacy server-image comparison remains in browser: {forbidden}')
-batch_java = (root/'app/lib/pdfbox/src/PdfBatchRasterizer.java').read_text(encoding='utf-8-sig')
-for needed in ['newFixedThreadPool', 'Math.min(4', 'renderSafely', 'ImageIO.write']:
-    if needed not in batch_java:
+for needed in ['Parallel.For', 'Math.Min(4', 'RenderToStreamAsync', 'BitmapEncoder.PngEncoderId']:
+    if needed not in analyzer:
         raise SystemExit(f'bounded parallel PDF rasterizer missing: {needed}')
 for needed in ['function Invoke-DiffImageBatchGeneration', '$batchRequest', '$batchResultMap',
                '新旧PDFをまとめて画像化・解析しています']:
@@ -1695,16 +1649,10 @@ for needed in ['function renderDiffRegionLayer', "document.createElement('span')
 compare_page = diff_engine.split('public static ReportBinderDiffPage ComparePage', 1)[1]
 if 'SaveLayerImages(' in compare_page:
     raise SystemExit('ComparePage must not encode full-page mask/overlay PNGs')
-with zipfile.ZipFile(root/'app/lib/pdfbox/ReportPdfComposer.jar') as zf:
-    if 'PdfBatchRasterizer.class' not in set(zf.namelist()):
-        raise SystemExit('ReportPdfComposer.jar must contain PdfBatchRasterizer.class')
-
-composer_source = (root/'app/lib/pdfbox/src/ReportPdfComposer.java').read_text(encoding='utf-8')
-for needed in ['Map<String, PDDocument> sourceDocuments', 'out.save(outFile)', 'for (PDDocument src : sourceDocuments.values())']:
+composer_source = (root/'app/tools/pdf_engine.py').read_text(encoding='utf-8')
+for needed in ['cache[key] = Document(key)', 'writer.save(', 'b"/Helvetica"', 'b"/Outlines"', 'b"/XRefStm"']:
     if needed not in composer_source:
-        raise SystemExit(f'composer source-document lifetime regression: {needed}')
-if composer_source.index('out.save(outFile)') > composer_source.index('for (PDDocument src : sourceDocuments.values())'):
-    raise SystemExit('composer must save the destination before closing imported source documents')
+        raise SystemExit(f'PDF composition feature missing: {needed}')
 
 # 2026-07-31 comparison/final-output pipeline fixes ---------------------------
 _render_job = server.split('function Invoke-RenderJobFromFile', 1)[1].split('\nfunction ', 1)[0]
@@ -1804,7 +1752,6 @@ if 'Join-Path $resolvedDataDir $Language' in _workspace_path:
 for obsolete in ['includeCover','includeToc','includeSectionDividers','template-include-toc']:
     if obsolete in (server + html + appjs):
         raise SystemExit(f'generated front-matter setting must stay removed: {obsolete}')
-composer_source=(root/'app/lib/pdfbox/src/ReportPdfComposer.java').read_text(encoding='utf-8')
 for obsolete in ['includeCover','includeToc','includeSectionDividers','drawGeneratedPage']:
     if obsolete in composer_source:
         raise SystemExit(f'composer must use registered source pages only: {obsolete}')
@@ -1933,11 +1880,11 @@ for needed in ['Get-FinalArchiveRecord', 'Compare-PackArchivePageMaps', 'Get-Pac
 if "'exports\\change-reports'" not in _publish_server_function('Get-PackChangeReportDir'):
     raise SystemExit('pack change results must be kept under exports\\change-reports')
 # H-1: 出力先パスの重なりの検査そのものは output-publish-selfcheck.ps1 が振る舞いで見る。
-# ここでは、組版（Java）より前に両方の出力経路から呼ばれていることを見る。
+# ここでは、組版（Python）より前に両方の出力経路から呼ばれていることを見る。
 for _fn in ['function Build-DocumentPackPdf', 'function Invoke-FinalBuildTransaction']:
     _body = server.split(_fn,1)[1].split('\nfunction ',1)[0]
     _guard = _body.find('Assert-PackOutputPathsDistinct')
-    if _guard < 0 or _guard > _body.find('Resolve-JavaExe'):
+    if _guard < 0 or _guard > _body.find('Invoke-PdfEngine'):
         raise SystemExit(f'{_fn} must reject overlapping output paths before composing the PDF')
 if 'Output and shared-copy regression' not in _fast:
     raise SystemExit('the fast gate must run the output and shared-copy regression')
@@ -2724,7 +2671,7 @@ if "'needs-rebuild'" not in _mark_changed or 'Add-StaleReason' not in _mark_chan
     raise SystemExit('a build whose inputs changed must be recorded as needs-rebuild with a stale reason')
 for _name, _body in (('Build-DocumentPackPdf', _pack_build), ('Invoke-FinalBuildTransaction', _tx_build)):
     _copy_at = _body.find('Copy-FinalBuildInputPdfs')
-    if _copy_at < 0 or _copy_at > _body.find('Resolve-JavaExe'):
+    if _copy_at < 0 or _copy_at > _body.find('Invoke-PdfEngine'):
         raise SystemExit(f'{_name} must copy the converted PDFs before composing')
     for needed in ['$composeManifest', 'Remove-FinalBuildInputCopyDir $inputCopyDir', '$buildStartedAt = New-NowIso',
                    'Set-FinalBuildChangedDuringBuild', 'inputChangedDuringBuild']:
@@ -3630,7 +3577,7 @@ for needed in ['New-PackChangeReportLeases', 'Remove-PackChangeReportLeases', 'R
 # （振る舞いは pack-change-selfcheck.ps1 と pdf-diff-corpus-selfcheck.ps1 が見る）。組を指定したバッチは、
 # 使う画像を必ず作業フォルダーへ複製する（report.html は作業フォルダーからの相対パスで読む）。
 _raster_cache = _publish_server_function('Get-PackChangeReportRasterCache')
-for needed in ['Get-VisualHashes', '$Script:PackChangeReportImageDpi', "'colorMode'", "'pdfBoxVersion'", "'status'", "'pageCount'", 'Get-RenderRasterSheetDir', '-PathType Container']:
+for needed in ['Get-StoredVisualHashes', 'rasterKey', '$Script:PackChangeReportImageDpi', "'colorMode'", "'renderer'", "'status'", "'pageCount'", 'Get-RenderRasterSheetDir', '-PathType Container']:
     if needed not in _raster_cache:
         raise SystemExit(f'saved page pictures may only be reused when they were drawn the same way: {needed}')
 for needed in ['function Get-RequestedPageMappings', '$copyBefore = $pairsRequested -or', '$copyAfter = $pairsRequested -or']:

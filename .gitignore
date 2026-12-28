@@ -1,4 +1,5 @@
 # ReportBinder runtime data
+/.takt/
 app/logs/*
 !app/logs/.gitkeep
 app/cache/
@@ -33,8 +34,8 @@ app/*-config.local.json
 *.lock
 
 # Third-party runtime payloads installed by tools/install-thirdparty.ps1
-app/lib/java/
-app/lib/pdfbox/pdfbox-app.jar
+app/lib/*
+/app/lib/python/
 app/web/pdfjs/pdf.min.mjs
 app/web/pdfjs/pdf.worker.min.mjs
 app/web/pdfjs/cmaps/

@@ -25,9 +25,7 @@ function New-TestPdf([string]$Path, [int]$LineCount) {
     $textPath = [IO.Path]::ChangeExtension($Path, '.txt')
     $lines = @(1..$LineCount | ForEach-Object { "Department report line $_ with table-like values A$_ B$_ C$_" })
     [IO.File]::WriteAllLines($textPath, $lines, (New-Object Text.UTF8Encoding($false)))
-    $java = Resolve-JavaExe
-    $jar = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
-    $run = Invoke-NativeCapture $java @('-jar', $jar, 'TextToPDF', '-standardFont', 'Helvetica', '-fontSize', '12', $Path, $textPath)
+    $run = Invoke-NativeCapture (Get-Command python.exe).Source @('-B',(Join-Path $Script:AppRoot 'tools\final-composition-selfcheck.py'),'--fixture',$textPath,$Path)
     if ([int]$run.exitCode -ne 0) { throw "Test PDF creation failed: $($run.text)" }
 }
 
@@ -44,7 +42,7 @@ Ensure-Package $paths -Languages @('ja')
 $pdfPath = Join-Path $submissionDir '02_ECM_department-pack.pdf'
 New-TestPdf $pdfPath 180
 $adapter = Get-SourceAdapterDescriptor 'pdf'
-Assert-PdfAdapterTest ([string]$adapter.adapterId -eq 'pdfbox-import-v1' -and [string]$adapter.unitKind -eq 'pdf-page') 'PDF adapter descriptor is invalid.'
+Assert-PdfAdapterTest ([string]$adapter.adapterId -eq 'python-import-v1' -and [string]$adapter.unitKind -eq 'pdf-page') 'PDF adapter descriptor is invalid.'
 $candidates = @(Get-SourceCandidates @('excel','pdf'))
 Assert-PdfAdapterTest ($candidates.Count -eq 1 -and [string]$candidates[0].sourceType -eq 'pdf') 'PDF candidate discovery failed.'
 $inspection = Inspect-Source ([pscustomobject]@{ relativePath='02_ECM_department-pack.pdf'; sourceType='pdf' })
@@ -57,7 +55,7 @@ try { [void](Inspect-PdfSourceFile $badPath) } catch { $brokenRejected = $true }
 Assert-PdfAdapterTest $brokenRejected 'Broken PDF was not rejected.'
 
 $encryptedPath = Join-Path $submissionDir 'protected.pdf'
-$encryptRun = Invoke-NativeCapture (Resolve-JavaExe) @('-jar', (Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'), 'Encrypt', '-O', 'ownerpass', '-U', 'userpass', $pdfPath, $encryptedPath)
+$encryptRun = Invoke-NativeCapture (Get-Command python.exe).Source @('-B',(Join-Path $Script:AppRoot 'tools\final-composition-selfcheck.py'),'--encrypt',$pdfPath,$encryptedPath)
 Assert-PdfAdapterTest ([int]$encryptRun.exitCode -eq 0) 'Encrypted PDF test fixture creation failed.'
 $encryptedRejected = $false
 try { [void](Inspect-PdfSourceFile $encryptedPath) } catch { $encryptedRejected = ($_.Exception.Message -match 'PDF') }

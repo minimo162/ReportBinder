@@ -25,7 +25,6 @@ permissions:
   contents: read
 
 jobs:
-  # 変更ごとの門。同梱JREもjarのビルドも要らないので依存導入の段が丸ごと無い。
   fast-gate:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -63,22 +62,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
-      # Defender はワークスペースへ書かれたばかりのファイルを走査する。同梱JREとjarは
-      # 毎回展開されるため、スイートで最初に起動するJVMがその費用を全部被っていた。
-      # 実測では同一ジョブ内で1本目が約65秒、2本目以降が約1.6秒。除外を入れて平す。
-      # 失敗してもジョブは続ける(権限が無い環境でも壊さない)。
-      - name: Exclude the workspace from realtime scanning
-        shell: powershell
-        continue-on-error: true
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath '${{ github.workspace }}' -ErrorAction Stop
-            Add-MpPreference -ExclusionProcess 'java.exe' -ErrorAction Stop
-            Write-Output 'Defender exclusions added.'
-          } catch {
-            Write-Output "Defender exclusions unavailable: $($_.Exception.Message)"
-          }
-
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -96,10 +79,6 @@ jobs:
         shell: powershell
         run: .\app\tools\install-thirdparty.ps1 -Force
 
-      - name: Rebuild ReportPdfComposer
-        shell: powershell
-        run: .\app\lib\pdfbox\build.ps1
-
       - name: Run complete CI acceptance suite
         shell: powershell
         run: .\app\tools\ci-selfcheck.ps1
@@ -109,5 +88,4 @@ jobs:
         shell: powershell
         run: |
           Remove-Item -LiteralPath .\app\thirdparty-cache -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item -LiteralPath .\app\lib\pdfbox\classes -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath .\app\tools\__pycache__ -Recurse -Force -ErrorAction SilentlyContinue

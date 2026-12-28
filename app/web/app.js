@@ -577,6 +577,13 @@ function pagePdfSubtext(p) {
 // 何が起きたのかも、どう戻ればよいのかも分からない。30分の無操作やノートPCの
 // スリープで自動終了する仕様なので、これは事故ではなく日常の状態。
 const SERVER_GONE_MESSAGE = '「資料をPDFにまとめる.cmd」をもう一度開くと、続きから再開できます。作業内容は保存されています。新しい画面が開いたら、この画面は閉じてください。（30分間操作がないと自動で終了します）';
+// 同梱Python（と、それで動かす pdf_engine.py）が無い・動かないエラーか。原稿の名前に
+// 「python」が入っているだけの「ファイルが見つかりません」は、ここに含めない。
+function isBundledPythonMissing(text) {
+  const part = "(?:python\\.exe|pdf_engine\\.py|同梱(?:の|版)?\\s*Python|Python\\s*(?:Runtime|ランタイム|実行環境))";
+  const failure = "(?:見つかりません|ありません|起動できません|実行できません|認識され|is not recognized|not found|cannot find)";
+  return new RegExp(`${part}[^\\n。]{0,80}?${failure}|${failure}[^\\n。]{0,200}?(?:python\\.exe|pdf_engine\\.py)`, 'i').test(text);
+}
 function userFriendlyError(message) {
   const text = String(message || '');
   const raw = text.length > 300 ? text.slice(0, 300) + '（以下省略）' : text;
@@ -585,11 +592,18 @@ function userFriendlyError(message) {
   }
   // サーバーが日本語で説明しているメッセージは、そのまま表示するのが最も正確。
   // 技術的なエラー(例外・スタックトレース等)のときだけ、対処ヒントを付けて原文も併記する。
-  const isTechnical = /Exception|StackTrace|HRESULT|at\s+java|COMException|System\./i.test(text);
+  const isTechnical = /Exception|StackTrace|HRESULT|Traceback \(most recent call last\)|COMException|System\./i.test(text);
   const hasJapanese = /[ぁ-んァ-ヶ一-龠]/.test(text);
+  const pdfRejectCode = /\b(?:ENCRYPTED|UNSUPPORTED|CORRUPT)_PDF\b/.test(text);
+  // 取り込めないPDFの案内は、対処まで含めてサーバーが書いている。末尾の補足に反応して別の対処を重ねない。
+  const pdfRejectText = text.includes('非対応形式のPDFのため取り込めません');
+  if (pdfRejectText && !isTechnical && !pdfRejectCode) return raw;
   let hint = '';
-  if (/用語 'java'|'java'\s*は.*認識され|java\.exe が見つかりません|Java Runtimeが(見つかり|あり)ません/i.test(text)) {
-    hint = '提出用PDFの作成に必要な追加ソフトが入っていません。情報システム担当者に「ReportBinderのセットアップ」の実行を依頼してください。';
+  if (pdfRejectCode || pdfRejectText) {
+    hint = '暗号化（保護）または非対応形式のPDFのため取り込めません。保護を解除するか、Edge／ブラウザで『PDFとして印刷』してから登録してください。';
+  } else if (isBundledPythonMissing(text)) {
+    // install-thirdparty.cmd は、同じフォルダーの install-thirdparty.ps1 をダブルクリックで動かす入口。
+    hint = 'PDFの処理に必要な同梱ソフト（Python）を使えません。情報システム担当者に、ReportBinderフォルダーの app\\tools\\install-thirdparty.cmd の実行を依頼してください。';
   } else if (/別のプロセスが使用中|being used by another process|使用中です/i.test(text)) {
     hint = 'ファイルが他のアプリで開かれています。該当ファイルを閉じてから再実行してください。';
   } else if (/アクセスが拒否|Access is denied|UnauthorizedAccess/i.test(text)) {
@@ -1697,7 +1711,15 @@ function renderDiagnosticsResult(){
   const statusLabel=value=>({ready:'利用可能',limited:'一部利用可能',blocked:'修復が必要','not-installed':'未導入',unsupported:'非対応版',unavailable:'起動不可'})[String(value||'')]||'判定できません';
   const statusClass=value=>String(value)==='ready'?'neutral':String(value)==='blocked'?'danger':'attention';
   const appRow=app=>{const item=app||{},detail=item.available?`Version ${item.version||'16'}${item.build?` / Build ${item.build}`:''}`:(item.userAction||'利用できません。');return`<div class="diagnostic-row"><div><strong>${escapeHtml(item.displayName||'Office')}</strong><span>${escapeHtml(detail)}</span></div>${badge(statusLabel(item.status),statusClass(item.status))}</div>`;};
-  let html=`<div class="diagnostics-summary"><div><strong>${escapeHtml(statusLabel(d.status))}</strong><p>${escapeHtml(d.summary||'')}</p></div>${badge(statusLabel(d.status),statusClass(d.status))}</div><div class="diagnostic-list">${appRow(office.excel)}${appRow(office.word)}${appRow(office.powerPoint)}<div class="diagnostic-row"><div><strong>PDFを作る機能</strong><span>PDF結合・プレビュー機能</span></div>${badge(runtime.java?.ready&&runtime.pdfbox?.ready&&runtime.pdfjs?.ready?'利用可能':'修復が必要',runtime.java?.ready&&runtime.pdfbox?.ready&&runtime.pdfjs?.ready?'neutral':'danger')}</div><div class="diagnostic-row"><div><strong>このPCの空き容量</strong><span>${storage.configured?`管理データの保存先 ${formatCapacity(storage.dataFreeBytes)} / 出力先 ${formatCapacity(storage.outputFreeBytes)}`:'フォルダー選択後に確認'}</span></div>${badge(storage.configured?'確認済み':'未設定',storage.configured?'neutral':'attention')}</div></div>`;
+  // PDFの機能は、直し方が違う2つに分けて出す。読み取りと表示はWindowsの描画機能と画面表示用ファイル、分割と結合は同梱のPython。
+  const winPdf=runtime.winPdf||{},python=runtime.python||{},pdfEngine=runtime.pdfEngine||{};
+  const viewReady=!!(winPdf.ready&&runtime.pdfjs?.ready),pythonReady=!!python.ready;
+  const withReason=(text,reason)=>{const cause=String(reason||'').replace(/\s+/g,' ').trim();return cause?`${text} 原因: ${cause.length>160?`${cause.slice(0,160)}…`:cause}`:text;};
+  const pythonVersion=String(python.version||'').replace(/^Python\s*/i,'').trim();
+  const viewDetail=viewReady?'Windows標準のPDF機能':winPdf.ready?'画面表示用のファイルが不足しています。':withReason('WindowsのPDF機能を使えません。',winPdf.error||pdfEngine.error);
+  const pythonDetail=pythonReady?`同梱のPython${pythonVersion?` ${pythonVersion}`:''}`:withReason('同梱のPythonを使えません。',python.error||pdfEngine.error);
+  const pdfRow=(name,ready,detail)=>`<div class="diagnostic-row"><div><strong>${name}</strong><span>${escapeHtml(detail)}</span></div>${badge(ready?'利用可能':'修復が必要',ready?'neutral':'danger')}</div>`;
+  let html=`<div class="diagnostics-summary"><div><strong>${escapeHtml(statusLabel(d.status))}</strong><p>${escapeHtml(d.summary||'')}</p></div>${badge(statusLabel(d.status),statusClass(d.status))}</div><div class="diagnostic-list">${appRow(office.excel)}${appRow(office.word)}${appRow(office.powerPoint)}${pdfRow('PDFの読み取りと表示',viewReady,viewDetail)}${pdfRow('PDFの分割と結合',pythonReady,pythonDetail)}<div class="diagnostic-row"><div><strong>このPCの空き容量</strong><span>${storage.configured?`管理データの保存先 ${formatCapacity(storage.dataFreeBytes)} / 出力先 ${formatCapacity(storage.outputFreeBytes)}`:'フォルダー選択後に確認'}</span></div>${badge(storage.configured?'確認済み':'未設定',storage.configured?'neutral':'attention')}</div></div>`;
   const advice=d.advice&&d.advice.steps?d.advice:null;
   const adviceSteps=advice?advice.steps.map(step=>String(step||'')).filter(step=>step.trim()):[];
   const canOpenTools=!!(advice&&String(advice.kind)==='install-online'&&String(advice.toolsDir||'').trim()&&advice.hasToolsDir!==false);
@@ -3507,7 +3529,7 @@ function startedRenderJobFrom(data){
 function deferredRenderMessage(data){return data&&data.renderStarted===false?String(data.renderMessage||''):'';}
 // 登録の失敗理由を画面に出す形へまとめる。以前は「詳細を確認」と促すだけで、
 // 詳細は非表示のログ(#log)にしか書いていなかったため、利用者には理由を知る手段が無かった。
-// 同じ理由はまとめ（Java未導入なら全件同じ）、違う理由はファイル名つきで3件まで。
+// 同じ理由はまとめ（同梱Pythonが使えないときなどは全件同じ）、違う理由はファイル名つきで3件まで。
 function registerErrorSummary(errors){
   const byReason=new Map();
   for(const e of asArray(errors)){

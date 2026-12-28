@@ -6,7 +6,7 @@ validationエラーはHTTP 400、未処理エラーはHTTP 500です。
 
 管理データの保存形式は汎用資料パック対応の`schemaVersion: 3`です。Local API V4は既存UIとの互換性のため、`structure`を従来の`schemaVersion: 2`、`workbooks / pages / volumes`形式へ変換して返します。保存データ上では`pack / source / unit / item / artifact / output`と互換フィールドが同期されます。
 
-V4の`/api/submission-files`、`/api/workbooks/register*`、`/api/workbooks/render/start`は、内部では共通原稿dispatcherを経由し、Excelは`excel-com-v1`、Wordは`word-com-v1`、PowerPointは`powerpoint-com-v1`、PDFは`pdfbox-import-v1`アダプターへ接続します。レスポンスには共通項目として`sourceId / sourceType / adapterId / packId`が追加される場合があります。従来の`workbookId / category`も維持します。
+V4の`/api/submission-files`、`/api/workbooks/register*`、`/api/workbooks/render/start`は、内部では共通原稿dispatcherを経由し、Excelは`excel-com-v1`、Wordは`word-com-v1`、PowerPointは`powerpoint-com-v1`、PDFは`python-import-v1`アダプターへ接続します。レスポンスには共通項目として`sourceId / sourceType / adapterId / packId`が追加される場合があります。従来の`workbookId / category`も維持します。
 
 ## V2 汎用資料パックAPI
 
@@ -267,9 +267,13 @@ Excel原稿のシートの選び方を変えて変換し直します。応答の
 
 `outputPdfExists`は永続化せず、レスポンス生成時に算出します。
 
+## GET /api/diagnostics
+
+Office を起動せず、PDF 処理に必要な `runtime.winPdf`、`runtime.python`、`runtime.pdfEngine` の状態を返します。
+
 ## POST /api/diagnostics/run
 
-Office、Java、PDFBox、PDF.js、保存先の動作環境を診断します。Excel/Wordはレジストリ登録だけでなくCOM起動と版番号を確認します。Officeを起動できない非対話セッションでもAPI自体は失敗せず、`ready / limited / blocked`と利用者向け対応を返します。
+Office、Windows.Data.Pdf、Python、PDF.js、保存先の動作環境を診断します。Excel/Wordはレジストリ登録だけでなくCOM起動と版番号を確認します。Officeを起動できない非対話セッションでもAPI自体は失敗せず、`ready / limited / blocked`と利用者向け対応を返します。
 
 ```jsonc
 {
@@ -281,15 +285,18 @@ Office、Java、PDFBox、PDF.js、保存先の動作環境を診断します。E
     "word": { "registered": true, "available": false, "status": "unavailable", "errorCode": "windows-session-unavailable" }
   },
   "runtime": {
-    "java": { "ready": true },
-    "pdfbox": { "ready": true },
+    "winPdf": { "ready": true, "available": true, "version": "Windows.Data.Pdf", "scaleFactor": 1.5, "detail": "Windows PDF 描画", "error": null },
+    "python": { "ready": true, "available": true, "version": "3.13.14", "path": "app/lib/python/python.exe", "detail": "Python Embeddable", "error": null },
+    "pdfEngine": { "ready": true, "composer": "python-stdlib-v1", "rasterizer": "winrt-pdf-v1", "detail": "PDF分割・結合・比較", "error": null },
     "pdfjs": { "ready": true }
   },
   "storage": { "configured": true, "dataFreeBytes": 100000000000, "outputFreeBytes": 100000000000 }
 }
 ```
 
-`status`が`blocked`のときは、次の一手を案内する`advice`フィールドが追加されます（旧クライアントは無視できる追加分）。配布形態は配布物の根にある`release-manifest.json`（package-release.ps1が出力）で判別します。`portableJavaIncluded: true`（flavor `shared-folder-offline` / `オフライン完結版`）の配布では壊れた配布として`kind: "redistribute"`を返し、`portableJavaIncluded: false`（flavor `オンライン導入版`）では導入コマンドで修復可能として`kind: "install-online"`を返します。マニフェストを持たない開発ツリーでは`app\lib\java`フォルダーの有無で推定します。マニフェストがあっても読み取れない場合は誤った案内を避けるため`advice`自体を省略し、従来どおりの応答に劣化します。
+実行環境が不足すると `blocked` が返ります。配布種別に応じて `advice.kind` は再配布の `redistribute` または修復の `install-online` です。
+
+PDF 登録時の `ENCRYPTED_PDF`、`UNSUPPORTED_PDF`、`CORRUPT_PDF` は、それぞれ暗号化、非対応の構造、破損を示します。PDF と PNG の配信は単一のバイト範囲を受け付け、正常な範囲には 206、無効な範囲には 416 を返します。
 
 ```jsonc
 // kind: "install-online" の例

@@ -10,12 +10,10 @@
 $ErrorActionPreference = 'Stop'
 $toolsRoot = $PSScriptRoot
 $appRoot = Split-Path -Parent $toolsRoot
-$javaExe = Join-Path $appRoot 'lib\java\bin\java.exe'
-$composerJar = Join-Path $appRoot 'lib\pdfbox\ReportPdfComposer.jar'
-$pdfBoxJar = Join-Path $appRoot 'lib\pdfbox\pdfbox-app.jar'
 $engineSource = Join-Path $toolsRoot 'DiffImageEngine.cs'
 
-foreach ($required in @($javaExe, $composerJar, $pdfBoxJar, $engineSource, $RequestPath)) {
+. (Join-Path $toolsRoot 'PdfEngine.ps1')
+foreach ($required in @($engineSource, $RequestPath)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "差分一括処理に必要なファイルが見つかりません: $required" }
 }
 
@@ -28,7 +26,6 @@ if ($items.Count -eq 0) {
 
 $rasterRoot = Join-Path ([IO.Path]::GetTempPath()) ('rb-diff-batch-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $rasterRoot -Force | Out-Null
-$tsvPath = Join-Path $rasterRoot 'requests.tsv'
 $totalWatch = [Diagnostics.Stopwatch]::StartNew()
 $rasterMs = 0
 $analysisMs = 0
@@ -39,11 +36,6 @@ $reusedRasterPageAssets = 0
 $rasterHashCache = @{}
 $rasterSignatureCache = @{}
 
-function ConvertTo-PathBase64([string]$Value) {
-    if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
-    return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Value)))
-}
-
 function Get-RasterPages([string]$ItemDirectory, [string]$Prefix) {
     return @(Get-ChildItem -LiteralPath $ItemDirectory -File -Filter ($Prefix + '-*.png') -ErrorAction SilentlyContinue |
         Sort-Object {
@@ -53,54 +45,25 @@ function Get-RasterPages([string]$ItemDirectory, [string]$Prefix) {
         ForEach-Object { $_.FullName })
 }
 
-function Get-CachedRasterPages([string]$Directory, [int]$ExpectedCount) {
-    if ([string]::IsNullOrWhiteSpace($Directory) -or -not (Test-Path -LiteralPath $Directory)) { return @() }
-    $pages = @(Get-ChildItem -LiteralPath $Directory -File -Filter 'page-*.png' -ErrorAction SilentlyContinue |
-        Sort-Object {
-            $match = [regex]::Match($_.BaseName, '(\d+)$')
-            if ($match.Success) { [int]$match.Groups[1].Value } else { [int]::MaxValue }
-        } |
-        ForEach-Object { $_.FullName })
+function Get-CachedRasterPages([string]$Directory, [int]$ExpectedCount, [string]$Key, [string]$RasterKey) {
+    $shortCache = $Directory -cmatch '[\\/]r-[0-9a-f]{16}$' -and [string]::Equals($RasterKey, $Key, [StringComparison]::Ordinal)
+    if (!$shortCache -and $Directory -cnotmatch ('[\\/]raster-' + [regex]::Escape($Key) + '[\\/][^\\/]+$')) { return @() }
+    $directoryPath = [WinPdfEngine]::IoPath($Directory)
+    if (![IO.Directory]::Exists($directoryPath)) { return @() }
+    $pages = @([IO.Directory]::GetFiles($directoryPath, 'page-*.png') |
+        Sort-Object { [int]([IO.Path]::GetFileNameWithoutExtension($_) -replace '^page-', '') })
     if ($ExpectedCount -gt 0 -and $pages.Count -ne $ExpectedCount) { return @() }
     return $pages
 }
 Add-Type -AssemblyName System.Drawing
 
-function Get-DiffRasterHash([string]$Path, [bool]$ContentOnly = $false) {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return '' }
-    $cacheKey = ('{0}|{1}' -f $(if ($ContentOnly) { 'content' } else { 'full' }),[IO.Path]::GetFullPath($Path))
-    if ($rasterHashCache.ContainsKey($cacheKey)) { return [string]$rasterHashCache[$cacheKey] }
-    $stream = $null; $bitmap = $null; $cropped = $null; $memory = $null
-    try {
-        if ($ContentOnly) {
-            $bitmap = [Drawing.Bitmap]::new($Path)
-            # Running headers/footers often contain only a date or physical page
-            # number. Ignore the outer bands for correspondence, while retaining
-            # the full-image hash below so those edits are still reported.
-            $top = [Math]::Max(0, [int][Math]::Floor($bitmap.Height * 0.06))
-            $bottom = [Math]::Min($bitmap.Height, [int][Math]::Ceiling($bitmap.Height * 0.92))
-            $rect = [Drawing.Rectangle]::new(0, $top, $bitmap.Width, [Math]::Max(1, $bottom - $top))
-            $cropped = $bitmap.Clone($rect, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
-            $memory = [IO.MemoryStream]::new()
-            $cropped.Save($memory, [Drawing.Imaging.ImageFormat]::Png)
-            $memory.Position = 0
-            $stream = $memory
-        } else {
-            $stream = [IO.File]::OpenRead($Path)
-        }
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try {
-            $result = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
-            $rasterHashCache[$cacheKey] = $result
-            return $result
-        }
-        finally { $sha.Dispose() }
-    } finally {
-        if ($null -ne $stream -and $stream -ne $memory) { $stream.Dispose() }
-        if ($null -ne $memory) { $memory.Dispose() }
-        if ($null -ne $cropped) { $cropped.Dispose() }
-        if ($null -ne $bitmap) { $bitmap.Dispose() }
+function Get-DiffRasterHash([string]$Path) {
+    if (!$rasterHashCache.ContainsKey($Path)) {
+        $stream = [IO.File]::OpenRead([WinPdfEngine]::IoPath($Path))
+        try { $rasterHashCache[$Path] = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+        finally { $stream.Dispose() }
     }
+    return $rasterHashCache[$Path]
 }
 
 function New-DiffPageMapping([int]$BeforeIndex, [int]$AfterIndex, [string]$Kind, [string]$Method, [bool]$Ambiguous = $false, [string]$Message = '') {
@@ -114,35 +77,16 @@ function New-DiffPageMapping([int]$BeforeIndex, [int]$AfterIndex, [string]$Kind,
     }
 }
 
-function Get-DiffRasterSignature([string]$Path) {
-    $cacheKey = [IO.Path]::GetFullPath($Path)
-    if ($rasterSignatureCache.ContainsKey($cacheKey)) { return ,([byte[]]$rasterSignatureCache[$cacheKey]) }
-    $bitmap = $null; $sample = $null; $graphics = $null
-    try {
-        $bitmap = [Drawing.Bitmap]::new($Path)
-        $size = 64
-        $sample = [Drawing.Bitmap]::new($size, $size, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
-        $graphics = [Drawing.Graphics]::FromImage($sample)
-        $graphics.Clear([Drawing.Color]::White)
-        $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
-        $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $sourceTop = [Math]::Max(0, [int][Math]::Floor($bitmap.Height * 0.06))
-        $sourceBottom = [Math]::Min($bitmap.Height, [int][Math]::Ceiling($bitmap.Height * 0.92))
-        $source = [Drawing.Rectangle]::new(0, $sourceTop, $bitmap.Width, [Math]::Max(1, $sourceBottom - $sourceTop))
-        $graphics.DrawImage($bitmap, [Drawing.Rectangle]::new(0, 0, $size, $size), $source, [Drawing.GraphicsUnit]::Pixel)
-        $values = [byte[]]::new($size * $size)
-        for ($y = 0; $y -lt $size; $y++) {
-            for ($x = 0; $x -lt $size; $x++) {
-                $color = $sample.GetPixel($x, $y)
-                $values[$y * $size + $x] = [byte][Math]::Max(0, [Math]::Min(255, [int][Math]::Round(0.299 * $color.R + 0.587 * $color.G + 0.114 * $color.B)))
-            }
-        }
-        $rasterSignatureCache[$cacheKey] = $values
-        return ,$values
-    } finally {
-        if ($null -ne $graphics) { $graphics.Dispose() }
-        if ($null -ne $sample) { $sample.Dispose() }
-        if ($null -ne $bitmap) { $bitmap.Dispose() }
+function Get-DiffRasterSignature($Paths,$Hashes) {
+    $missing = [ordered]@{}
+    for ($i=0; $i -lt $Paths.Count; $i++) {
+        $hash = $Hashes[$i]
+        if (!$rasterSignatureCache.ContainsKey($hash)) { $missing[$hash] = $Paths[$i] }
+    }
+    if ($missing.Count) {
+        $signatures = [ReportBinderDiffEngine]::Signatures([string[]]@($missing.Values))
+        $i = 0
+        foreach ($hash in $missing.Keys) { $rasterSignatureCache[$hash] = $signatures[$i++] }
     }
 }
 
@@ -171,10 +115,15 @@ function Get-DiffPageMappings($BeforePages, $AfterPages, [string]$ItemKind, $Unc
     # aligns pages when a running label/date changes on every page at the same time.
     $beforeFullHashes = @($before | ForEach-Object { Get-DiffRasterHash ([string]$_) })
     $afterFullHashes = @($after | ForEach-Object { Get-DiffRasterHash ([string]$_) })
-    $beforeHashes = @($before | ForEach-Object { Get-DiffRasterHash ([string]$_) $true })
-    $afterHashes = @($after | ForEach-Object { Get-DiffRasterHash ([string]$_) $true })
-    $beforeSignatures = @($before | ForEach-Object { ,(Get-DiffRasterSignature ([string]$_)) })
-    $afterSignatures = @($after | ForEach-Object { ,(Get-DiffRasterSignature ([string]$_)) })
+    if ($m -eq $n -and ($beforeFullHashes -join ',') -eq ($afterFullHashes -join ',')) {
+        for ($i=0; $i -lt $m; $i++) { New-DiffPageMapping $i $i 'unchanged' 'exact-raster-sequence' }
+        return
+    }
+    Get-DiffRasterSignature ($before + $after) ($beforeFullHashes + $afterFullHashes)
+    $beforeHashes = @($beforeFullHashes | ForEach-Object { $rasterSignatureCache[$_].contentHash })
+    $afterHashes = @($afterFullHashes | ForEach-Object { $rasterSignatureCache[$_].contentHash })
+    $beforeSignatures = @($beforeFullHashes | ForEach-Object { ,$rasterSignatureCache[$_].values })
+    $afterSignatures = @($afterFullHashes | ForEach-Object { ,$rasterSignatureCache[$_].values })
     $distance = New-Object 'double[,]' $m,$n
     $rowMinimums = @(); $columnMinimums = @()
     for ($i = 0; $i -lt $m; $i++) {
@@ -289,53 +238,43 @@ function Get-RequestedPageMappings($Item, [int]$BeforeCount, [int]$AfterCount) {
 }
 
 try {
-    $lines = @()
     $cachedPagesById = @{}
-    $needsRaster = $false
+    $rasterWatch = [Diagnostics.Stopwatch]::StartNew()
     foreach ($item in $items) {
         $id = [string]$item.id
         if ($id -notmatch '^[A-Za-z0-9_-]+$') { throw "差分一括処理IDが不正です: $id" }
-        $beforeCached = @(Get-CachedRasterPages ([string]$item.beforeRasterDirectory) ([int]$item.beforePageCount))
-        $afterCached = @(Get-CachedRasterPages ([string]$item.afterRasterDirectory) ([int]$item.afterPageCount))
+        if (!(Test-WinPdfEngine)) { throw 'Windows PDF 描画機能を利用できません。' }
+        $renderer = 'winrt-pdf'
+        $key = Get-PdfRasterKey $renderer $Dpi
+        $beforeCached = @(Get-CachedRasterPages ([string]$item.beforeRasterDirectory) ([int]$item.beforePageCount) $key ([string]$item.rasterKey))
+        $afterCached = @(Get-CachedRasterPages ([string]$item.afterRasterDirectory) ([int]$item.afterPageCount) $key ([string]$item.rasterKey))
+        $nativeDir = Join-Path $rasterRoot ('native-' + $id)
+        try {
+                if (!$beforeCached.Count -and $item.beforePdf) { [WinPdfEngine]::Raster($item.beforePdf,$nativeDir,'before-',$Dpi) }
+                if (!$afterCached.Count -and $item.afterPdf) { [WinPdfEngine]::Raster($item.afterPdf,$nativeDir,'after-',$Dpi) }
+        } catch { throw "WindowsでPDFを画像化できません。$($_.Exception.Message)" }
         $beforePdf = $(if ($beforeCached.Count -gt 0) { '' } else { [string]$item.beforePdf })
         $afterPdf = $(if ($afterCached.Count -gt 0) { '' } else { [string]$item.afterPdf })
         if ($beforeCached.Count -gt 0) { $cacheHitSides++ }
-        elseif (-not [string]::IsNullOrWhiteSpace($beforePdf)) { $rasterizedSides++; $needsRaster = $true }
+        elseif ($beforePdf) { $rasterizedSides++ }
         if ($afterCached.Count -gt 0) { $cacheHitSides++ }
-        elseif (-not [string]::IsNullOrWhiteSpace($afterPdf)) { $rasterizedSides++; $needsRaster = $true }
+        elseif ($afterPdf) { $rasterizedSides++ }
         $cachedPagesById[$id] = [ordered]@{
+            renderer = $renderer
+            rasterKey = $key
+            nativeDir = $nativeDir
             before = @($beforeCached)
             after = @($afterCached)
             beforePersistent = ($beforeCached.Count -gt 0)
             afterPersistent = ($afterCached.Count -gt 0)
         }
-        $lines += ($id + "`t" + (ConvertTo-PathBase64 $beforePdf) + "`t" + (ConvertTo-PathBase64 $afterPdf))
     }
-    [IO.File]::WriteAllLines($tsvPath, $lines, [Text.UTF8Encoding]::new($false))
-
     $threads = [Math]::Max(1, [Math]::Min(4, [Environment]::ProcessorCount))
-    $rasterWatch = [Diagnostics.Stopwatch]::StartNew()
-    if ($needsRaster) {
-        $nativeOutput = @()
-        $nativeExitCode = -1
-        $previousPreference = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Continue'
-            $nativeOutput = @(& $javaExe '-Djava.awt.headless=true' '-cp' "$composerJar;$pdfBoxJar" 'PdfBatchRasterizer' '--request' $tsvPath '--output' $rasterRoot '--dpi' $Dpi '--threads' $threads 2>&1 |
-                ForEach-Object { [string]$_ })
-            $nativeExitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $previousPreference
-        }
-        if ($nativeExitCode -ne 0) {
-            throw ("PDF一括画像化に失敗しました。`n" + ($nativeOutput -join "`n"))
-        }
-    }
     $rasterWatch.Stop()
     $rasterMs = [int64]$rasterWatch.ElapsedMilliseconds
 
     if (-not ('ReportBinderDiffEngine' -as [type])) {
-        Add-Type -Path $engineSource -ReferencedAssemblies @('System.Drawing')
+        Import-RbEngine DiffImageEngine
     }
 
     $analysisWatch = [Diagnostics.Stopwatch]::StartNew()
@@ -361,6 +300,9 @@ try {
                 }
             }
             $cached = $cachedPagesById[$id]
+            $result.renderer = $cached.renderer
+            $result.rasterKey = $cached.rasterKey
+            if ($cached.renderer -eq 'winrt-pdf') { $itemRasterDir = $cached.nativeDir }
             $beforePersistent = [bool]$cached.beforePersistent
             $afterPersistent = [bool]$cached.afterPersistent
             $beforePages = @($cached.before)
@@ -373,7 +315,7 @@ try {
             else { $pageMappings = @(Get-DiffPageMappings $beforePages $afterPages $kind $unchangedPageSet) }
             if ($pageMappings.Count -eq 0) { throw '比較できるPDFページがありません。' }
             $outputDirectory = [IO.Path]::GetFullPath([string]$item.outputDirectory)
-            if (-not (Test-Path -LiteralPath $outputDirectory)) { New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null }
+            [void][IO.Directory]::CreateDirectory([WinPdfEngine]::IoPath($outputDirectory))
             $pagesById[$id] = New-Object System.Collections.ArrayList
             $pageMappingByNumber = @{}
             for ($i = 0; $i -lt $pageMappings.Count; $i++) {

@@ -49,35 +49,30 @@ function Invoke-SelfCheck {
     throw 'Pythonが見つかりません。先に app\tools\selfcheck.py を実行してください。'
 }
 
-function Invoke-ThirdPartyCheck([bool]$RequirePortableJava) {
+function Invoke-ThirdPartyCheck {
     $script = Join-Path $root 'app\tools\verify-thirdparty.ps1'
     if (-not (Test-Path -LiteralPath $script)) {
         throw "依存物検証スクリプトが見つかりません: $script"
     }
-    if ($RequirePortableJava) {
-        & $script -RequirePdfJs -RequirePortableJava
-    } else {
-        & $script -RequirePdfJs
+    if (Get-ChildItem -LiteralPath (Join-Path $root 'app\lib') -Force | Where-Object Name -ne 'python') {
+        throw '配布対象外のランタイムが app\lib に残っています。'
     }
+    & $script -RequirePdfJs
     if ($LASTEXITCODE -ne 0) {
         throw '第三者依存物の検証に失敗しました。app\tools\install-thirdparty.cmd を実行してください。'
     }
 }
 
-function Assert-StagedDependencies([string]$StageRoot, [bool]$IncludeJava) {
+function Assert-StagedDependencies([string]$StageRoot) {
     $required = @(
-        (Join-Path $StageRoot 'app\lib\pdfbox\pdfbox-app.jar'),
-        (Join-Path $StageRoot 'app\lib\pdfbox\ReportPdfComposer.jar'),
+        (Join-Path $StageRoot 'app\lib\python\python.exe'),
+        (Join-Path $StageRoot 'app\tools\pdf_engine.py'),
+        (Join-Path $StageRoot 'app\tools\WinPdfEngine.cs'),
+        (Join-Path $StageRoot 'app\tools\PdfEngine.ps1'),
         (Join-Path $StageRoot 'app\web\pdfjs\pdf.min.mjs'),
         (Join-Path $StageRoot 'app\web\pdfjs\pdf.worker.min.mjs'),
         (Join-Path $StageRoot 'app\web\pdfjs\LICENSE')
     )
-    if ($IncludeJava) {
-        $required += (Join-Path $StageRoot 'app\lib\java\bin\java.exe')
-        $required += (Join-Path $StageRoot 'app\lib\java\release')
-        $required += (Join-Path $StageRoot 'app\lib\java\NOTICE')
-        $required += (Join-Path $StageRoot 'app\lib\java\JAVA_VERSION.txt')
-    }
     $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
     $maps = Join-Path $StageRoot 'app\web\pdfjs\cmaps'
     $fonts = Join-Path $StageRoot 'app\web\pdfjs\standard_fonts'
@@ -90,13 +85,7 @@ function Assert-StagedDependencies([string]$StageRoot, [bool]$IncludeJava) {
     if ($missing.Count -gt 0) {
         throw ("配布物に必要な依存ファイルがありません:`n" + ($missing -join "`n"))
     }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
-    $composer = [IO.Compression.ZipFile]::OpenRead((Join-Path $StageRoot 'app\lib\pdfbox\ReportPdfComposer.jar'))
-    try {
-        foreach ($entry in @('ReportPdfComposer.class','ReportPdfComposer$ContentSpec.class','BatchPdfSplitter.class','PdfPageAnalyzer.class','PdfBatchRasterizer.class')) {
-            if ($null -eq $composer.GetEntry($entry)) { throw "配布物のPDF組版jarに必要なクラスがありません: $entry" }
-        }
-    } finally { $composer.Dispose() }
+    & (Join-Path $StageRoot 'app\tools\verify-thirdparty.ps1') -RequirePdfJs | Out-Host
 }
 
 function Remove-PathIfExists([string]$Path) {
@@ -109,8 +98,7 @@ function Remove-RuntimeFiles([string]$StageRoot) {
     foreach ($path in @(
         (Join-Path $StageRoot 'app\config.json'),
         (Join-Path $StageRoot 'app\thirdparty-cache'),
-        (Join-Path $StageRoot 'app\logs'),
-        (Join-Path $StageRoot 'app\lib\pdfbox\classes')
+        (Join-Path $StageRoot 'app\logs')
     )) {
         Remove-PathIfExists $path
     }
@@ -132,7 +120,6 @@ function Remove-RuntimeFiles([string]$StageRoot) {
 function Remove-ReleaseDevelopmentFiles([string]$StageRoot) {
     foreach ($relativePath in @(
         '.git', '.github', '.agents', '.codex', '.gitignore', '.claude', '.verify-evidence', 'AGENTS.md', 'CLAUDE.md',
-        'app\lib\pdfbox\src', 'app\lib\pdfbox\build.ps1',
         'app\tools\fixtures', 'app\tools\selfcheck.py',
         'app\tools\schema-v3-selfcheck.ps1', 'app\tools\source-adapter-selfcheck.ps1',
         'app\tools\pdf-source-adapter-selfcheck.ps1', 'app\tools\word-source-adapter-selfcheck.ps1',
@@ -202,20 +189,20 @@ function Write-IntegrityManifest([string]$StageRoot) {
     Write-Host ("integrity manifest: {0} files" -f $count)
 }
 
-function Write-ReleaseManifest([string]$StageRoot, [string]$Flavor, [bool]$IncludeJava) {
+function Write-ReleaseManifest([string]$StageRoot, [string]$Flavor) {
     $runtimeVersion = 'legacy'
     $runtimePath = Join-Path $StageRoot 'app\runtime-version.json'
     if (Test-Path -LiteralPath $runtimePath) {
         try { $runtimeVersion = [string]((Get-Content -LiteralPath $runtimePath -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch { }
     }
-    $composerPath = Join-Path $StageRoot 'app\lib\pdfbox\ReportPdfComposer.jar'
-    $pdfboxPath = Join-Path $StageRoot 'app\lib\pdfbox\pdfbox-app.jar'
+    $composerPath = Join-Path $StageRoot 'app\tools\pdf_engine.py'
+    $pythonPath = Join-Path $StageRoot 'app\lib\python\python.exe'
     $manifest = [ordered]@{
         schemaVersion=1; product='ReportBinder'; flavor=$Flavor; runtimeVersion=$runtimeVersion
-        createdAt=(Get-Date).ToString('o'); portableJavaIncluded=$IncludeJava
+        createdAt=(Get-Date).ToString('o'); pythonIncluded=$true
         sha256=[ordered]@{
             composer=(Get-FileHash -LiteralPath $composerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            pdfbox=(Get-FileHash -LiteralPath $pdfboxPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            python=(Get-FileHash -LiteralPath $pythonPath -Algorithm SHA256).Hash.ToLowerInvariant()
         }
     }
     [IO.File]::WriteAllText((Join-Path $StageRoot 'release-manifest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
@@ -233,8 +220,6 @@ function Remove-SharedFolderDevelopmentFiles([string]$StageRoot) {
         '共有フォルダー用フォルダー作成.cmd',
         'docs\API.md',
         'docs\ReportBinder_UIUX改修指示書_V4.md',
-        'app\lib\pdfbox\src',
-        'app\lib\pdfbox\build.ps1',
         'app\tools\fixtures',
         'app\tools\selfcheck.py',
         'app\tools\create-scale-benchmark-fixtures.py',
@@ -266,6 +251,8 @@ function Assert-SharedFolderLayout([string]$StageRoot) {
         'release-manifest.json',
         'app\launch.ps1',
         'app\server.ps1',
+        'app\tools\PdfEngine.ps1',
+        'app\tools\WinPdfEngine.cs',
         'app\default-config.json',
         'app\runtime-version.json',
         'app\web\index.html'
@@ -288,8 +275,6 @@ function Assert-SharedFolderLayout([string]$StageRoot) {
         'app\config.json',
         'app\logs',
         'app\thirdparty-cache',
-        'app\lib\pdfbox\src',
-        'app\lib\pdfbox\build.ps1',
         'app\tools\fixtures',
         'app\tools\selfcheck.py',
         'app\tools\package-release.ps1',
@@ -325,7 +310,7 @@ function Assert-SharedFolderLayout([string]$StageRoot) {
 }
 
 function Copy-ReleaseSource([string]$StageRoot) {
-    $excludedTopLevelNames = @('.git', '.github', '.agents', '.codex', '.gitignore', '.claude', '.verify-evidence', 'AGENTS.md', 'CLAUDE.md', 'tmp')
+    $excludedTopLevelNames = @('.git', '.github', '.agents', '.codex', '.gitignore', '.claude', '.verify-evidence', '.takt', 'AGENTS.md', 'CLAUDE.md', 'tmp')
     foreach ($item in (Get-ChildItem -LiteralPath $root -Force)) {
         if ($excludedTopLevelNames -contains $item.Name) { continue }
         Copy-Item -LiteralPath $item.FullName -Destination $StageRoot -Recurse -Force
@@ -380,7 +365,7 @@ function Publish-SharedFolderStage([string]$StageRoot, [string]$TargetRoot) {
     }
 
     try {
-        [void](Assert-StagedDependencies -StageRoot $TargetRoot -IncludeJava $true)
+        [void](Assert-StagedDependencies -StageRoot $TargetRoot)
         [void](Assert-SharedFolderLayout $TargetRoot)
         $buildingMarker = Join-Path $TargetRoot '_作成中.txt'
         if (Test-Path -LiteralPath $buildingMarker) {
@@ -423,11 +408,11 @@ function New-SharedFolderRelease {
         [void](Remove-RuntimeFiles $stage)
         [void](Remove-ReleaseDevelopmentFiles $stage)
         [void](Remove-SharedFolderDevelopmentFiles $stage)
-        [void](Write-ReleaseManifest $stage 'shared-folder-offline' $true)
+        [void](Write-ReleaseManifest $stage 'shared-folder-offline')
         # マニフェストは全ファイル削除が終わった後に作る。順序を変えると、削除済みの
         # ファイルが記録されて利用者側の検証が必ず失敗する。
         [void](Write-IntegrityManifest $stage)
-        [void](Assert-StagedDependencies -StageRoot $stage -IncludeJava $true)
+        [void](Assert-StagedDependencies -StageRoot $stage)
         [void](Assert-SharedFolderLayout $stage)
 
         $targetBase = Join-Path $OutputDir ("ReportBinder_共有フォルダー用_{0}" -f $stamp)
@@ -444,7 +429,7 @@ function New-SharedFolderRelease {
     }
 }
 
-function New-ReleaseZip([string]$Suffix, [bool]$IncludeJava) {
+function New-ReleaseZip([string]$Suffix) {
     $tempBase = Join-Path ([IO.Path]::GetTempPath()) "ReportBinderPackage_$([guid]::NewGuid().ToString('N'))"
     $stage = Join-Path $tempBase 'ReportBinder'
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
@@ -452,13 +437,9 @@ function New-ReleaseZip([string]$Suffix, [bool]$IncludeJava) {
         Copy-ReleaseSource $stage
         Remove-RuntimeFiles $stage
         Remove-ReleaseDevelopmentFiles $stage
-        if (-not $IncludeJava) {
-            $java = Join-Path $stage 'app\lib\java'
-            if (Test-Path -LiteralPath $java) { Remove-Item -LiteralPath $java -Recurse -Force }
-        }
-        [void](Write-ReleaseManifest $stage $Suffix $IncludeJava)
+        [void](Write-ReleaseManifest $stage $Suffix)
         [void](Write-IntegrityManifest $stage)
-        [void](Assert-StagedDependencies -StageRoot $stage -IncludeJava $IncludeJava)
+        [void](Assert-StagedDependencies -StageRoot $stage)
         $zip = Join-Path $OutputDir "ReportBinder_V5_${Suffix}_${stamp}.zip"
         if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
         [void](New-Utf8Zip $stage $zip)
@@ -497,7 +478,7 @@ if ($SharedFolderOnly) {
     # 開発リポジトリ全体を対象にするselfcheckは、ローカルのログやキャッシュでも失敗する。
     # 共有配布作成では、実際に配布するstagingの依存物と完成レイアウトだけを検証する。
     # 共有フォルダー版は、ネットワーク接続なしで各PCへローカル展開できる完成版に限定する。
-    Invoke-ThirdPartyCheck $true
+    Invoke-ThirdPartyCheck
     Invoke-ReleaseEvidenceGate
     [void][IO.Directory]::CreateDirectory($OutputDir)
     $sharedFolder = New-SharedFolderRelease
@@ -520,13 +501,10 @@ if ($SharedFolderOnly) {
 }
 
 Invoke-SelfCheck
-# PDFBox and PDF.js are included in both ZIP release variants.
-Invoke-ThirdPartyCheck $false
-# The offline-complete release must contain its own verified portable JRE even if system Java exists.
-Invoke-ThirdPartyCheck $true
+Invoke-ThirdPartyCheck
 
 Invoke-ReleaseEvidenceGate
 [void][IO.Directory]::CreateDirectory($OutputDir)
-$offline = New-ReleaseZip 'オフライン完結版' $true
-$online  = New-ReleaseZip 'オンライン導入版' $false
+$offline = New-ReleaseZip 'オフライン完結版'
+$online  = New-ReleaseZip 'オンライン導入版'
 Write-Host "作成しました:`n$offline`n$online"

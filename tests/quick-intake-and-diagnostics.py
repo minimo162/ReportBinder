@@ -57,8 +57,8 @@ def hint_for(name, status):
     return HINTS[status].format(app=APP_NAMES.get(Path(name).suffix.lower(), ''))
 
 
-# 画面の主メッセージに出してはいけないもの（例外の型名・HRESULT・.NETやJavaの英文）。
-TECHNICAL = re.compile(r'Exception|HRESULT|0x[0-9A-Fa-f]{6,}|\bat line\b|argument\(s\)|個の引数を指定して|being used by another process|java\.|元のエラー|(?:型|type) "System\.')
+# 画面の主メッセージに出してはいけないもの（例外の型名・HRESULT・.NETやPythonの英文）。
+TECHNICAL = re.compile(r'Exception|HRESULT|0x[0-9A-Fa-f]{6,}|\bat line\b|argument\(s\)|個の引数を指定して|being used by another process|Traceback|元のエラー|(?:型|type) "System\.')
 
 
 # ---------------------------------------------------------------- 合否の記録
@@ -123,7 +123,7 @@ def held_open(path, share):
 class OwnedProcesses:
     """このテストが起こしたプロセスだけを数え、終わらせるための入れ物（ジョブオブジェクト）。
 
-    サーバーから起きる変換ワーカーやJavaも自動で入る。ExcelはCOMが別の親から起こすため、
+    サーバーから起きる変換ワーカーやPythonも自動で入る。ExcelはCOMが別の親から起こすため、
     サーバーが REPORTBINDER_OFFICE_CLAIM_DIR に残す「自分のExcel」の記録で見分ける。
     PCで元から動いているExcelには触らない。
     """
@@ -478,10 +478,12 @@ def test_quick_start(server, area):
 
 
 def copy_app(target):
-    """一部だけ差し替えて動かすための、サーバーの写し（画面と同梱のJavaは入れない）。"""
+    """一部だけ差し替えて動かすための、サーバーの写し（画面と同梱のPythonは入れない）。"""
     (target / 'tools').mkdir(parents=True)
     for name in ('server.ps1', 'default-config.json', 'runtime-version.json'):
         shutil.copy2(ROOT / 'app' / name, target / name)
+    for name in ('PdfEngine.ps1', 'WinPdfEngine.cs', 'DiffImageEngine.cs'):
+        shutil.copy2(ROOT / 'app/tools' / name, target / 'tools' / name)
     return target
 
 
@@ -778,7 +780,7 @@ def test_file_health(server, area):
     CHECK.equal({name: item['lockStatus'] for name, item in listed.items()}, {name: expected.get(name, 'ok') for name in listed}, '候補の lockStatus')
     CHECK.equal({name: item['humanHint'] for name, item in listed.items()}, {name: hint_for(name, expected.get(name, 'ok')) for name in listed}, '候補の humanHint は実際のアプリ名で案内する')
     CHECK.equal(legacy, {name: item['lockStatus'] for name, item in listed.items()}, '旧APIの候補にも同じ状態が付く')
-    CHECK.equal({row['relativePath']: row['code'] for row in rejected['errors']}, {'使用中.pdf': 'file-locked', '空.pdf': 'empty-file', '鍵付き.pdf': 'encrypted-pdf'}, '登録できない理由を分類する')
+    CHECK.equal({row['relativePath']: row['code'] for row in rejected['errors']}, {'使用中.pdf': 'file-locked', '空.pdf': 'empty-file', '鍵付き.pdf': 'ENCRYPTED_PDF'}, '登録できない理由を分類する')
     CHECK.equal([row['error'] for row in rejected['errors'][:2]], [HINTS['locked'], HINTS['empty']], '登録できない理由は候補一覧と同じ文面')
     for row in rejected['errors']:
         readable(row['error'], f'登録エラー（{row["relativePath"]}）')
@@ -790,7 +792,7 @@ def test_file_health(server, area):
     write_password_pdf(folder / '鍵付きになる.pdf')
     (folder / '壊れる.pdf').write_bytes(b'%PDF-1.4\nbroken')
     (folder / '空になる.pdf').write_bytes(b'')
-    failing = {'使用中.pdf': 'file-locked', '空になる.pdf': 'empty-file', '壊れる.pdf': 'open-failed', '鍵付きになる.pdf': 'encrypted-pdf'}
+    failing = {'使用中.pdf': 'file-locked', '空になる.pdf': 'empty-file', '壊れる.pdf': 'CORRUPT_PDF', '鍵付きになる.pdf': 'ENCRYPTED_PDF'}
     with held_open(folder / '使用中.pdf', SHARE_NONE):
         job = wait_render(server, server.post('/api/v2/sources/render/start', {'packId': pack, 'sourceIds': [by_name[name] for name in pdfs]})['jobId'])
     CHECK.equal(job['status'], 'completed-with-errors', '読めない原稿があっても、ほかの原稿は変換する')
@@ -866,7 +868,7 @@ def test_output_locked(server, area):
         pass  # 点検が開いたままにしていれば、ここで失敗する。
     CHECK.equal(build(server, pack, 'main')['status'], 'completed', '閉じれば、同じ操作で作成できる')
 
-    # 変換済みPDFが壊れていて組版が失敗しても、Javaの例外を主メッセージに出さない。
+    # 変換済みPDFが壊れていて組版が失敗しても、Pythonの例外を主メッセージに出さない。
     workspace = Path(started['outputDir']).parent / 'data' / 'workspace'
     page = server.get('/api/state')['structure']['pages'][0]
     content = workspace / page['contentPdf']
@@ -876,7 +878,7 @@ def test_output_locked(server, area):
     broken = build(server, pack, 'main')
     CHECK.equal([error['code'] for error in broken['errors']], ['compose-failed'], '組版の失敗を分類する')
     readable(broken['errors'][0]['error'], '組版の失敗')
-    CHECK.ok('java' in broken['errors'][0]['detail'].lower() or 'PDFBox' in broken['errors'][0]['detail'], '組版の生のエラーは detail に残す')
+    CHECK.ok('CORRUPT_PDF' in broken['errors'][0]['detail'], '組版の生のエラーは detail に残す')
 
 
 # ---------------------------------------------------------------- 5. Excelのシートの選び方
