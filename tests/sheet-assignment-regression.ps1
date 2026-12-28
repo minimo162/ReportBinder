@@ -210,7 +210,7 @@ Assert-SheetTest ([int](Get-DataProperty $again 'removedSheetSelectionResiduePag
 Assert-SheetTest (Test-StructureDocument (Read-StructureUnlocked 'ja') 'ja') 'The cleaned structure is not a valid document.'
 
 # ---- 物理ページの頁・左右（見開き） ---------------------------------------------------
-# 出力先ごとに1頁＝右から数え、奇数＝右（ReportPdfComposer.java のパンチ穴シフトと同じ）。
+# 出力先ごとに1頁＝右から数え、奇数＝右（pdf_engine.py のパンチ穴シフトと同じ）。
 # 頁数は変換PDFから数える。ページ数だけを持つ偽のPDFを置く。
 function Write-TestContentPdf([string]$WorkbookId, [string]$SheetName, [int]$PageCount) {
     $rel = [string]@(Get-TestPage $WorkbookId $SheetName)[0].contentPdf

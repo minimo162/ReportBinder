@@ -1,7 +1,7 @@
 ﻿param()
 
 # 提出用PDF一式の変更点（出力先単位）の計算を、server.ps1 の実物の関数で確かめる。
-# Java・Office は使わない。ページの対応付け（Compare-PackArchivePageMaps）は副作用の無い
+# Office は使わない。ページの対応付け（Compare-PackArchivePageMaps）は副作用の無い
 # 関数なので、manifest・metadata を直接組んで渡す。既定の組み合わせ（Resolve-PackChangePair）と
 # GET /api/v2/outputs/changes の本体（Get-PackChangeSummary）は、出力済みのPDFとアーカイブを
 # 直接置いて確かめる（output-publish-selfcheck.ps1 と同じやり方）。
@@ -227,7 +227,9 @@ function Set-ArchivedOutput([string]$Volume, [string]$Content, $Manifest, $Metad
     return $buildId
 }
 function Write-TestVisualHashes([string]$Snapshot, [string]$Version, [hashtable]$Sheets) {
-    Write-JsonFile (Join-Path (Get-RenderRecordDir 'ja' 'wb_a' $Snapshot $Version) 'visual-hashes.json') (New-TestHashes $Sheets)
+    $record = New-TestHashes $Sheets
+    $record.visualHashProfile = Get-VisualHashProfile
+    Write-JsonFile (Join-Path (Get-RenderRecordDir 'ja' 'wb_a' $Snapshot $Version) 'visual-hashes.json') $record
 }
 
 $oneItem = @((New-TestItem 'A' 2))
@@ -815,7 +817,7 @@ Assert-ChangeTest ([int]$failedImages.meta.detailPageCount -eq 0 -and [string]$f
 Assert-ChangeTest (@($failedImages.status.warnings).Count -eq 1 -and [string]@($failedImages.status.warnings)[0].code -eq 'detail-images' -and [int]$Script:FakeLeaseReleased -eq 8) "The picture failure was not kept as a warning or the leases were not released: released=$($Script:FakeLeaseReleased)"
 $Script:FakeBatchMode = 'ok'
 
-# 版の解析が保存したページ画像（raster-v1）を使うのは、記録が同じ解像度・色・PDFBox で、シートが解析でき、
+# 版の解析が保存したページ画像（raster-v1）を使うのは、記録が同じ解像度・色・renderer で、シートが解析でき、
 # ページ数がわかり、フォルダーがあるときだけ。どれか欠ければ $null（変換PDFから画像化する）。
 function Write-TestRasterHashes([string]$Snapshot, [string]$Version, [hashtable]$Sheets, $HashProfile, [string]$Status = 'ok') {
     $list = @()
@@ -842,8 +844,8 @@ $rasterCache = Get-PackChangeReportRasterCache 'ja' $rasterSide
 Assert-ChangeTest ($null -ne $rasterCache -and [string]$rasterCache.directory -eq $rasterDir -and [int]$rasterCache.pageCount -eq 2) "Saved page pictures of an analysed version were not offered: $(ConvertTo-Json -InputObject $rasterCache -Compress)"
 Write-TestRasterHashes 's7' 'v7' @{ 'シートA' = @('K1','K2') } (Copy-TestProfile $goodProfile 'dpi' 150)
 Assert-ChangeTest ($null -eq (Get-PackChangeReportRasterCache 'ja' $rasterSide)) 'Saved page pictures of another resolution were used.'
-Write-TestRasterHashes 's7' 'v7' @{ 'シートA' = @('K1','K2') } (Copy-TestProfile $goodProfile 'pdfBoxVersion' 'older')
-Assert-ChangeTest ($null -eq (Get-PackChangeReportRasterCache 'ja' $rasterSide)) 'Saved page pictures drawn by another PDFBox were used.'
+Write-TestRasterHashes 's7' 'v7' @{ 'シートA' = @('K1','K2') } (Copy-TestProfile $goodProfile 'renderer' 'older')
+Assert-ChangeTest ($null -eq (Get-PackChangeReportRasterCache 'ja' $rasterSide)) 'Saved page pictures drawn by another renderer were used.'
 Write-TestRasterHashes 's7' 'v7' @{ 'シートA' = @('K1','K2') } (Copy-TestProfile $goodProfile 'colorMode' 'GRAY')
 Assert-ChangeTest ($null -eq (Get-PackChangeReportRasterCache 'ja' $rasterSide)) 'Saved page pictures of another color mode were used.'
 Write-TestRasterHashes 's7' 'v7' @{ 'シートA' = @('K1','K2') } $goodProfile 'error'

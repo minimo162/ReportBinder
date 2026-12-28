@@ -1,7 +1,7 @@
 ﻿param()
 
 # 更新確認・提出用PDF出力の高速化で、結果が変わっていないことを server.ps1 の実物の関数で確かめる。
-# Java・Office は使わない。
+# Office は使わない。
 #
 # 守ること:
 # - 提出用PDFの指紋（「最新」かどうかの判定値）と、manifest・物理ページ・ブロッカー・指紋の入力が、
@@ -119,7 +119,7 @@ function Get-FinalBuildInputSnapshotBaseline($Structure,[string]$Language,[strin
         $normalized=($rel -replace '\\','/').ToLowerInvariant();$fpPages+=[ordered]@{pageId=$pageId;itemId=[string](Get-DataProperty $item 'itemId' $pageId);order=[double]$p.order;enabled=[bool]$p.enabled;volume=[string]$p.volume;title=$title;pageRange=$range;numberingMode=[string]$p.numberingMode;contentPdf=$normalized;contentPdfSize=$size;contentPdfLastWriteUtcTicks=$ticks;lastRenderedVersionId=[string]$wb.lastRenderedVersionId}
         if($full){$manifest+=[ordered]@{pageId=$pageId;itemId=[string](Get-DataProperty $item 'itemId' $pageId);sourceId=[string]$p.workbookId;unitId=$unitId;artifactId=[string](Get-DataProperty $artifact 'artifactId' $artifactId);sourceType=$sourceType;sourceKey=$sourceKey;title=$title;bookmarkTitle=$bookmarkTitle;sectionId=$sectionId;sectionTitle=$sectionTitle;sourcePdf=$full;sourcePageStart=$rangeStart;sourcePageEnd=$rangeEnd;sourcePageCount=$sourcePageCount;numberingMode=[string]$p.numberingMode;punchShiftPt=(Convert-CmToPt 0.2)}}
     }
-    # 左右は出力先ごとの物理ページ番号の奇偶で決める（奇数＝右）。ReportPdfComposer.java の
+    # 左右は出力先ごとの物理ページ番号の奇偶で決める（奇数＝右）。pdf_engine.py の
     # パンチ穴シフトと同じ規則。1頁は台紙0の右、2・3頁は台紙1。指紋（fpPages）には入れない。
     $physicalPages=@();$outputPageNumber=0
     foreach($entry in $manifest){

@@ -1,4 +1,4 @@
-﻿# Scope=Fast は変更ごとの門。同梱JREもjarのビルドも要らない検査だけを並べる。
+﻿# Scope=Fast checks the source tree.
 # Scope=Full は受け入れスイート全部。手動実行とリリース前だけ回す。
 param(
     [ValidateSet('Full','Fast')]
@@ -285,8 +285,6 @@ function Assert-PackageContents([string]$OutputRoot) {
 function Remove-CiGeneratedFiles {
     foreach ($path in @(
         (Join-Path $appRoot 'thirdparty-cache'),
-        (Join-Path $appRoot 'lib\pdfbox\classes'),
-        (Join-Path $repoRoot 'tmp\pdfs\pr7-final-composition'),
         (Join-Path $toolsRoot '__pycache__'),
         (Join-Path $repoRoot 'tests\__pycache__')
     )) {
@@ -309,9 +307,9 @@ try {
         # 壊しうる唯一の種類で、しかも外部依存ゼロの1.7秒で確かめられるため。
         Invoke-Checked 'Schema migration regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'schema-v3-selfcheck.ps1'))
         # 提出用PDFの出力先の重なりと共有用フォルダーへのコピーは、中身の違うPDFを
-        # 「最新」として共有へ出しうる経路。Java も Office も要らないので毎回見る。
+        # 「最新」として共有へ出しうる経路。Office も要らないので毎回見る。
         Invoke-Checked 'Output and shared-copy regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'output-publish-selfcheck.ps1'))
-        # 一式の変更点（前回コピーした版との頁・左右の対応付け）も Java・Office なしで見られる。
+        # 一式の変更点（前回コピーした版との頁・左右の対応付け）も Office なしで見られる。
         Invoke-Checked 'Pack change regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'pack-change-selfcheck.ps1'))
         # シートの振り分け（外したシート・改名の旧名が未振り分けに残らないこと）も毎回見る。
         Invoke-Checked 'Sheet assignment regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $repoRoot 'tests\sheet-assignment-regression.ps1'))
@@ -328,7 +326,7 @@ try {
         return
     }
 
-    Invoke-Checked 'Third-party verification' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'verify-thirdparty.ps1'),'-RequirePdfJs','-RequirePortableJava')
+    Invoke-Checked 'Third-party verification' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'verify-thirdparty.ps1'),'-RequirePdfJs')
     Remove-CiGeneratedFiles
     Invoke-Checked 'Repository selfcheck' $python.file (@($python.prefix) + @((Join-Path $toolsRoot 'selfcheck.py')))
     Invoke-Checked 'JavaScript syntax' $node @('--check',(Join-Path $repoRoot 'tests\diff-regression.mjs'))
@@ -347,8 +345,12 @@ try {
     Invoke-Checked 'Pack change regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'pack-change-selfcheck.ps1'))
     Invoke-Checked 'Sheet assignment regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $repoRoot 'tests\sheet-assignment-regression.ps1'))
     Invoke-Checked 'Speed regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $repoRoot 'tests\speed-regression.ps1'))
-    # 起動した実サーバーで、フォルダー選択からの取り込み・配置・診断を見る。同梱JREとOfficeを使うためFullだけ。
-    Invoke-Checked 'Quick intake and diagnostics regression' $python.file (@($python.prefix) + @((Join-Path $repoRoot 'tests\quick-intake-and-diagnostics.py')))
+    # Office integration requires an interactive Windows session.
+    if ($env:RB_TEST_NO_OFFICE -eq '1') {
+        Write-Output 'SKIPPED: Quick intake and diagnostics requires Office COM.'
+    } else {
+        Invoke-Checked 'Quick intake and diagnostics regression' $python.file (@($python.prefix) + @((Join-Path $repoRoot 'tests\quick-intake-and-diagnostics.py')))
+    }
     Invoke-Checked 'History logic regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'history-logic-selfcheck.ps1'))
     Invoke-Checked 'Custom pack workflow regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $toolsRoot 'custom-pack-workflow-selfcheck.ps1'))
     # この3本は書かれていたのに、どのCI経路からも呼ばれていなかった。原稿アダプタは
@@ -358,7 +360,9 @@ try {
     # Word のアダプタ検証だけは DOCX の実物と、実際の Word による変換が要る
     # (他のアダプタ検証と違い、変換を差し替えていない)。Office の入っている開発機では
     # 実行し、入っていないCIランナーでは飛ばす。飛ばしたことは必ず出力に残す。
-    if ($null -eq [Type]::GetTypeFromProgID('Word.Application')) {
+    if ($env:RB_TEST_NO_OFFICE -eq '1') {
+        Write-Output 'SKIPPED: Word COM disabled in non-interactive tests.'
+    } elseif ($null -eq [Type]::GetTypeFromProgID('Word.Application')) {
         Write-Output '== Word source adapter regression =='
         Write-Output 'SKIPPED: Word is not installed on this machine, so the real conversion path cannot run here.'
     } else {

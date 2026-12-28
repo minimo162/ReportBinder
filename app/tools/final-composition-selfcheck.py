@@ -5,17 +5,37 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import tempfile
+import os
+import sys
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 import subprocess
 from pathlib import Path
 
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import NameObject, ArrayObject, DecodedStreamObject
+from PIL import Image, ImageChops
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PDFBOX = ROOT / "app" / "lib" / "pdfbox"
+ENGINE = [str(ROOT / "app/lib/python/python.exe"), "-B", str(ROOT / "app/tools/pdf_engine.py")]
+
+
+def fixture(mode, source, target):
+    if mode == "--encrypt":
+        pdf = PdfWriter(clone_from=source)
+        pdf.encrypt("userpass", "ownerpass")
+        pdf.write(target)
+        return
+    doc = canvas.Canvas(target, pagesize=A4)
+    for i, line in enumerate(Path(source).read_text("utf-8-sig").splitlines()):
+        if i and i % 50 == 0:
+            doc.showPage()
+        doc.drawString(36, 790 - 14 * (i % 50), line)
+    doc.save()
 
 
 def make_source(path: Path, label: str, pages: int) -> None:
@@ -45,14 +65,81 @@ def outline_titles(reader: PdfReader) -> list[str]:
     return result
 
 
+def check_pixels(work):
+    src = work / "rotations.pdf"
+    doc = canvas.Canvas(str(src), pagesize=(300, 400))
+    for _ in range(6):
+        doc.rect(100, 150, 40, 50, fill=1)
+        doc.drawInlineImage(Image.new("RGB", (15, 20), "red"), 120, 220)
+        doc.linkURL("https://example.invalid", (100, 150, 140, 200))
+        doc.showPage()
+    doc.save()
+    pdf = PdfWriter(clone_from=src)
+    for i, rotation in enumerate((0, 0, 90, 180, 270, 0)):
+        page = pdf.pages[i]
+        if i:
+            page.cropbox.lower_left = (15, 40)
+            page.cropbox.upper_right = (285, 375)
+        page.rotate(rotation)
+    state = DecodedStreamObject()
+    state.set_data(b"\n1 0 0 1 70 90 cm 0 0 1 1 re W n\n")
+    last = pdf.pages[-1]
+    last[NameObject("/Contents")] = ArrayObject([last.raw_get("/Contents"), pdf._add_object(state)])
+    source = work / "states.pdf"
+    pdf.write(source)
+    original = PdfReader(source)
+    for mode in ("visible", "none", "shift"):
+        output = work / f"{mode}.pdf"
+        manifest = dict(outputPdf=str(output), pages=[dict(
+            sourcePdf=str(source), sourcePageStart=1, sourcePageEnd=6,
+            numberingMode="visible" if mode == "visible" else "none",
+            punchShiftPt=10 if mode == "shift" else 0, bookmarkTitle="検証用")])
+        spec = work / f"{mode}.json"
+        spec.write_text(json.dumps(manifest), encoding="utf-8")
+        subprocess.run([*ENGINE, "compose", "--manifest", spec], check=True)
+        reader = PdfReader(output, strict=True)
+        assert outline_titles(reader) == ["検証用"] and reader.outline[0].typ == "/Fit"
+        assert reader.get_destination_page_number(reader.outline[0]) == 0
+        assert len(reader.pages) == 6
+        for a, b in zip(original.pages, reader.pages):
+            assert (a.mediabox, a.cropbox, a.rotation) == (b.mediabox, b.cropbox, b.rotation)
+            assert b["/Annots"][0].get_object()["/A"]["/URI"] == "https://example.invalid"
+            raw = a["/Contents"]
+            contents = raw if isinstance(raw, list) else [raw]
+            assert [x.get_object()._data for x in contents] == [x.get_object()._data for x in b["/Contents"][1:-1]]
+            if mode == "visible":
+                assert b["/Resources"]["/Font"]["/F_RB_PG"]["/BaseFont"] == "/Helvetica"
+    cmd = """
+    $ErrorActionPreference = 'Stop'
+    . ./app/tools/PdfEngine.ps1
+    Import-RbEngine WinPdfEngine
+    foreach ($mode in 'visible','none','shift') {
+        [WinPdfEngine]::Raster((Join-Path $env:RB_PIXEL_TEST "$mode.pdf"),$env:RB_PIXEL_TEST,"$mode-",144)
+    }
+    """
+    subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                   env={**os.environ, "RB_PIXEL_TEST": str(work)}, cwd=ROOT, check=True)
+    for i in range(1, 7):
+        def pixels(mode):
+            with Image.open(work / f"{mode}-{i:04d}.png") as im:
+                return im.convert("L")
+        plain, visible, shifted = map(pixels, ("none", "visible", "shift"))
+        w, h = plain.size
+        assert (w, h) == ((600, 800) if i == 1 else (670, 540) if i in (3, 5) else (540, 670))
+        x, y, r, b = ImageChops.difference(plain, visible).getbbox()
+        assert abs(x+r-w) < 8 and 30 <= h-b <= 41 and r-x > b-y >= 7, (i, x, y, r, b)
+        def ink(im):
+            return im.point(lambda v: 255 if v < 100 else 0).getbbox()
+        start, moved = ink(plain), ink(shifted)
+        assert abs(moved[0]-start[0] - (20 if i % 2 else -20)) <= 2 and abs(moved[1]-start[1]) <= 1
+        print("PASS page", i, "number bounds", (x, y, r, b), "shift", moved[0]-start[0])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
-    work = ROOT / "tmp" / "pdfs" / "pr7-final-composition"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
+    work = Path(tempfile.mkdtemp(prefix="rb-compose-"))
     source_a = work / "alpha.pdf"
     source_b = work / "beta.pdf"
     output = work / "structured.pdf"
@@ -98,22 +185,7 @@ def main() -> int:
         ],
     }
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    java_candidates = [ROOT / "app" / "lib" / "java" / "bin" / "java.exe"]
-    java_candidates.extend((ROOT / "app" / "lib" / "java").glob("**/bin/java.exe"))
-    java = next((candidate for candidate in java_candidates if candidate.is_file()), None)
-    if java is None:
-        java_name = shutil.which("java")
-        if not java_name:
-            raise RuntimeError("Java runtime not found")
-        java = Path(java_name)
-    command = [
-        str(java),
-        "-cp",
-        f"{PDFBOX / 'ReportPdfComposer.jar'};{PDFBOX / 'pdfbox-app.jar'}",
-        "ReportPdfComposer",
-        "--manifest",
-        str(manifest_path),
-    ]
+    command = [*ENGINE, "compose", "--manifest", str(manifest_path)]
     result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
@@ -128,10 +200,15 @@ def main() -> int:
     print("PASS pageRange selected Alpha 2-3 and Beta 1")
     print("PASS source-only composition without generated cover, TOC, or dividers")
     print("PASS item-derived PDF bookmarks")
+    check_pixels(work)
     if not args.keep:
+        import shutil
         shutil.rmtree(work)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) == 4 and sys.argv[1] in ("--fixture", "--encrypt"):
+        fixture(*sys.argv[1:])
+    else:
+        raise SystemExit(main())

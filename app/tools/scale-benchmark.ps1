@@ -304,8 +304,9 @@ try {
             status=$diagnostics.status
             excel=$diagnostics.office.excel
             word=$diagnostics.office.word
-            java=$diagnostics.runtime.java
-            pdfbox=$diagnostics.runtime.pdfbox
+            python=($diagnostics.runtime.python | Select-Object ready,available,version)
+            winPdf=$diagnostics.runtime.winPdf
+            pdfEngine=$diagnostics.runtime.pdfEngine
             pdfjs=$diagnostics.runtime.pdfjs
         }
         workload=[ordered]@{

@@ -16,8 +16,9 @@ try {
     New-Item -ItemType Directory -Path $corpusRoot,$renderRoot,$fontCacheRoot -Force | Out-Null
     $python = (Get-Command python.exe -ErrorAction Stop).Source
     $node = (Get-Command node.exe -ErrorAction Stop).Source
-    $java = Join-Path $appRoot 'lib\java\bin\java.exe'
-    $pdfbox = Join-Path $appRoot 'lib\pdfbox\pdfbox-app.jar'
+    . (Join-Path $toolsRoot 'PdfEngine.ps1')
+    Import-RbEngine WinPdfEngine
+    Add-Type -AssemblyName System.Drawing
     & $python (Join-Path $toolsRoot 'create-pdf-diff-corpus.py') --output $corpusRoot
     if ($LASTEXITCODE -ne 0) { throw 'PDF diff corpus generation failed.' }
     $manifestPath = Join-Path $corpusRoot 'manifest.json'
@@ -27,11 +28,13 @@ try {
             $pdfName = [string]$case.$property
             $pdfPath = Join-Path $corpusRoot $pdfName
             $prefix = Join-Path $renderRoot (([IO.Path]::GetFileNameWithoutExtension($pdfName)) + '-')
-            & $java ("-Dpdfbox.fontcache={0}" -f $fontCacheRoot) -jar $pdfbox PDFToImage -format bmp -color rgb -dpi ([int]$manifest.dpi) -page ([int]$case.page) -prefix $prefix $pdfPath
-            if ($LASTEXITCODE -ne 0) { throw "PDF corpus rendering failed: $pdfName" }
+            [WinPdfEngine]::Raster($pdfPath,$renderRoot,([IO.Path]::GetFileName($prefix)),[int]$manifest.dpi)
+            $bitmap = [Drawing.Bitmap]::FromFile(('{0}{1:D4}.png' -f $prefix,[int]$case.page))
+            try { $bitmap.Save(("{0}{1}.bmp" -f $prefix,$case.page),[Drawing.Imaging.ImageFormat]::Bmp) }
+            finally { $bitmap.Dispose() }
         }
     }
-    $alignmentRenderRoot = Join-Path $renderRoot 'page-alignment'
+    $alignmentRenderRoot = Join-Path $renderRoot ('raster-' + (Get-PdfRasterKey 'winrt-pdf' $manifest.dpi))
     $alignmentBeforeRoot = Join-Path $alignmentRenderRoot 'before'
     $alignmentAfterRoot = Join-Path $alignmentRenderRoot 'after'
     New-Item -ItemType Directory -Path $alignmentBeforeRoot,$alignmentAfterRoot -Force | Out-Null
@@ -39,9 +42,7 @@ try {
         $pdfName = [string]$manifest.pageAlignment.$side
         $pdfPath = Join-Path $corpusRoot $pdfName
         $sideRoot = if ($side -eq 'before') { $alignmentBeforeRoot } else { $alignmentAfterRoot }
-        $prefix = Join-Path $sideRoot 'page-'
-        & $java ("-Dpdfbox.fontcache={0}" -f $fontCacheRoot) -jar $pdfbox PDFToImage -format png -color rgb -dpi ([int]$manifest.dpi) -prefix $prefix $pdfPath
-        if ($LASTEXITCODE -ne 0) { throw "PDF page-alignment rendering failed: $pdfName" }
+        [WinPdfEngine]::Raster($pdfPath,$sideRoot,'page-',[int]$manifest.dpi)
     }
     $riskRenderRoots = @{}
     foreach ($property in @('redesignBefore','redesignAfter','redesignAmbiguous','duplicateBefore','duplicateAfter','scanBefore','scanNoise','scanChanged')) {
@@ -49,9 +50,7 @@ try {
         $pdfPath = Join-Path $corpusRoot $pdfName
         $sideRoot = Join-Path $alignmentRenderRoot $property
         New-Item -ItemType Directory -Path $sideRoot -Force | Out-Null
-        $prefix = Join-Path $sideRoot 'page-'
-        & $java ("-Dpdfbox.fontcache={0}" -f $fontCacheRoot) -jar $pdfbox PDFToImage -format png -color rgb -dpi ([int]$manifest.dpi) -prefix $prefix $pdfPath
-        if ($LASTEXITCODE -ne 0) { throw "PDF risk-alignment rendering failed: $pdfName" }
+        [WinPdfEngine]::Raster($pdfPath,$sideRoot,'page-',[int]$manifest.dpi)
         $riskRenderRoots[$property] = $sideRoot
     }
     $alignmentRequestPath = Join-Path $testRoot 'page-alignment-request.json'

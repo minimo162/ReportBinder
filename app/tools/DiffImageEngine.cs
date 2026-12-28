@@ -66,6 +66,50 @@ public static class ReportBinderDiffEngine
     private const int MaximumModifiedLabelsPerPage = 12;
     private const int MaximumAlignmentOffset = 4;
 
+    public sealed class PageSignature
+    {
+        public string contentHash;
+        public byte[] values = new byte[64 * 64];
+    }
+
+    // Decode each distinct page once for correspondence. Exclude running
+    // headers/footers only here; the full-file digest still detects their edits.
+    public static PageSignature[] Signatures(string[] paths)
+    {
+        var result = new PageSignature[paths.Length];
+        Parallel.For(0, paths.Length, new ParallelOptions { MaxDegreeOfParallelism = 4 }, delegate(int i) {
+            using (var stream = File.OpenRead(IoPath(paths[i])))
+            using (var image = new Bitmap(stream))
+            using (var sample = new Bitmap(64, 64, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(sample))
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                int top = (int)Math.Floor(image.Height * .06);
+                int bottom = (int)Math.Ceiling(image.Height * .92);
+                var rect = new Rectangle(0, top, image.Width, bottom - top);
+                var signature = new PageSignature();
+                var pixels = image.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    var raw = new byte[checked(rect.Width * rect.Height * 4)];
+                    for (int y = 0; y < rect.Height; y++)
+                        Marshal.Copy(IntPtr.Add(pixels.Scan0, y * pixels.Stride), raw, y * rect.Width * 4, rect.Width * 4);
+                    signature.contentHash = rect.Width + ":" + BitConverter.ToString(sha.ComputeHash(raw));
+                }
+                finally { image.UnlockBits(pixels); }
+                g.Clear(Color.White);
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(image, new Rectangle(0, 0, 64, 64), rect, GraphicsUnit.Pixel);
+                byte[] rgb = ReadBgr(sample);
+                for (int k = 0; k < signature.values.Length; k++)
+                    signature.values[k] = (byte)Math.Round(.299 * rgb[k*3+2] + .587 * rgb[k*3+1] + .114 * rgb[k*3]);
+                result[i] = signature;
+            }
+        });
+        return result;
+    }
+
     public static double MeanAbsoluteByteDistance(byte[] before, byte[] after)
     {
         if (before == null || after == null || before.Length == 0 || before.Length != after.Length) return 1.0;
@@ -89,10 +133,25 @@ public static class ReportBinderDiffEngine
         public double confidence;
     }
 
+    // .NET Framework can open extended paths even when system long paths are disabled.
+    private static string IoPath(string path)
+    {
+        if (String.IsNullOrEmpty(path) || path.StartsWith(@"\\?\")) return path;
+        string full = Path.GetFullPath(path);
+        if (full.Length < 240) return full;
+        return full.StartsWith(@"\\") ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
+
+    private static void SavePng(Bitmap image, string path)
+    {
+        using (var stream = File.Create(IoPath(path))) image.Save(stream, ImageFormat.Png);
+    }
+
     private static Bitmap LoadImage(string path)
     {
         if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
-        using (Image src = Image.FromFile(path))
+        using (var stream = File.OpenRead(path))
+        using (Image src = Image.FromStream(stream))
         {
             return new Bitmap(src);
         }
@@ -107,7 +166,7 @@ public static class ReportBinderDiffEngine
             g.Clear(Color.White);
             // DrawImageUnscaled scales by the source DPI metadata despite its name.
             // An explicit destination rectangle keeps this 1:1 in pixels even when
-            // PDFBox omits or changes the PNG resolution metadata.
+            // Raster images may omit resolution metadata.
             if (source != null) g.DrawImage(source, new Rectangle(0, 0, source.Width, source.Height));
         }
         return normalized;
@@ -187,8 +246,8 @@ public static class ReportBinderDiffEngine
             using (Bitmap empty = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
             {
                 empty.SetPixel(0, 0, Color.Transparent);
-                empty.Save(maskPath, ImageFormat.Png);
-                empty.Save(overlayPath, ImageFormat.Png);
+                SavePng(empty, maskPath);
+                SavePng(empty, overlayPath);
             }
             return;
         }
@@ -235,8 +294,8 @@ public static class ReportBinderDiffEngine
                     og.DrawString(label, font, Brushes.White, labelBox, format);
                 }
             }
-            mask.Save(maskPath, ImageFormat.Png);
-            overlay.Save(overlayPath, ImageFormat.Png);
+            SavePng(mask, maskPath);
+            SavePng(overlay, overlayPath);
         }
     }
 
@@ -613,10 +672,10 @@ public static class ReportBinderDiffEngine
         if (!String.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath) &&
             source != null && source.Width == normalized.Width && source.Height == normalized.Height)
         {
-            File.Copy(sourcePath, destination, true);
+            File.Copy(sourcePath, IoPath(destination), true);
             return;
         }
-        normalized.Save(destination, ImageFormat.Png);
+        SavePng(normalized, destination);
     }
 
     private static bool TryGetImageSize(string path, out int width, out int height)
@@ -624,7 +683,8 @@ public static class ReportBinderDiffEngine
         width = 0;
         height = 0;
         if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
-        using (Image image = Image.FromFile(path))
+        using (var stream = File.OpenRead(path))
+        using (Image image = Image.FromStream(stream))
         {
             width = image.Width;
             height = image.Height;
@@ -646,14 +706,14 @@ public static class ReportBinderDiffEngine
         string destination = Path.Combine(outputDirectory, name);
         if (!String.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
         {
-            File.Copy(sourcePath, destination, true);
+            File.Copy(sourcePath, IoPath(destination), true);
             return name;
         }
         using (Bitmap blank = new Bitmap(width, height, PixelFormat.Format24bppRgb))
         using (Graphics graphics = Graphics.FromImage(blank))
         {
             graphics.Clear(Color.White);
-            blank.Save(destination, ImageFormat.Png);
+            SavePng(blank, destination);
         }
         return name;
     }
@@ -749,6 +809,9 @@ public static class ReportBinderDiffEngine
         bool copyBefore,
         bool copyAfter)
     {
+        beforePath = IoPath(beforePath);
+        afterPath = IoPath(afterPath);
+        outputDirectory = IoPath(outputDirectory);
         Directory.CreateDirectory(outputDirectory);
         if (forcedKind == "unchanged" || forcedKind == "added" ||
             forcedKind == "removed" || forcedKind == "unknown")

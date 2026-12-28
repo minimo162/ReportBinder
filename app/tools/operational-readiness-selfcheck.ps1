@@ -87,10 +87,14 @@ Assert-OperationsTest ([string]$manualJournal.phase -eq 'manual-recovery-require
 
 # Diagnostics must always return a useful result, even when Office COM cannot be
 # started in a service/non-interactive Windows session.
+if ($env:RB_TEST_NO_OFFICE -eq '1') {
+    Write-Output 'SKIPPED: Office COM probes disabled for non-interactive testing.'
+    function Get-OfficeApplicationDiagnostic { return @{available=$false;status='unverified'} }
+}
 $diagnostics = Get-SystemDiagnostics 'ja'
 Assert-OperationsTest (@('ready','limited','blocked') -contains [string]$diagnostics.status) 'Diagnostics status is invalid.'
 Assert-OperationsTest ($null -ne $diagnostics.office.excel -and $null -ne $diagnostics.office.word -and $null -ne $diagnostics.office.powerPoint) 'Office diagnostics are missing.'
-Assert-OperationsTest ([bool]$diagnostics.runtime.pdfbox.ready) 'Bundled PDF engine was not detected.'
+Assert-OperationsTest ($diagnostics.runtime.pdfEngine.ready -and $diagnostics.runtime.python.ready -and $diagnostics.runtime.winPdf.ready) 'Bundled PDF engine was not detected.'
 Assert-OperationsTest ([bool]$diagnostics.runtime.pdfjs.ready) 'Bundled PDF viewer was not detected.'
 
 # Automation settings are validated and persisted, and retry metadata survives

@@ -14,19 +14,14 @@
 $ErrorActionPreference = 'Stop'
 $toolsRoot = $PSScriptRoot
 $appRoot = Split-Path -Parent $toolsRoot
-$javaExe = Join-Path $appRoot 'lib\java\bin\java.exe'
-$pdfBoxJar = Join-Path $appRoot 'lib\pdfbox\pdfbox-app.jar'
 $engineSource = Join-Path $toolsRoot 'DiffImageEngine.cs'
 
-if (-not (Test-Path -LiteralPath $javaExe)) { throw "Java runtime が見つかりません: $javaExe" }
-if (-not (Test-Path -LiteralPath $pdfBoxJar)) { throw "PDFBox が見つかりません: $pdfBoxJar" }
+. (Join-Path $toolsRoot 'PdfEngine.ps1')
 if (-not (Test-Path -LiteralPath $engineSource)) { throw "差分画像エンジンが見つかりません: $engineSource" }
 
 $outputFull = [IO.Path]::GetFullPath($OutputDirectory)
 if (-not (Test-Path -LiteralPath $outputFull)) { New-Item -ItemType Directory -Path $outputFull -Force | Out-Null }
-# PDFBoxの出力先にGUID付き一時名を足すと、深い履歴フォルダでは
-# Windows PowerShell 5.1 / JavaのMAX_PATHを超える。作業画像は短いTEMPへ置き、
-# 完成した比較PNGだけを履歴キャッシュへ保存する。
+# 短い一時パスを使用する。
 $rasterRoot = Join-Path ([IO.Path]::GetTempPath()) ('rb-diff-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $rasterRoot -Force | Out-Null
 
@@ -34,35 +29,21 @@ function Invoke-PdfRaster([string]$PdfPath, [string]$Prefix) {
     if ([string]::IsNullOrWhiteSpace($PdfPath)) { return @() }
     $full = [IO.Path]::GetFullPath($PdfPath)
     if (-not (Test-Path -LiteralPath $full)) { throw "比較対象PDFが見つかりません: $full" }
-    $prefixPath = Join-Path $rasterRoot ($Prefix + '-')
-    $previousPreference = $ErrorActionPreference
-    $nativeOutput = @()
-    $nativeExitCode = -1
     try {
-        $ErrorActionPreference = 'Continue'
-        $nativeOutput = @(& $javaExe -jar $pdfBoxJar PDFToImage -dpi $Dpi -format png -color rgb -outputPrefix $prefixPath $full 2>&1 | ForEach-Object { [string]$_ })
-        $nativeExitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if ($nativeExitCode -ne 0) {
-        throw ("PDFを画像化できませんでした。`n" + ($nativeOutput -join "`n"))
-    }
-    return @(Get-ChildItem -LiteralPath $rasterRoot -File -Filter ($Prefix + '-*.png') -ErrorAction SilentlyContinue |
-        Sort-Object {
-            $m = [regex]::Match($_.BaseName, '(\d+)$')
-            if ($m.Success) { [int]$m.Groups[1].Value } else { [int]::MaxValue }
-        } |
-        ForEach-Object { $_.FullName })
+        [WinPdfEngine]::Raster($full,$rasterRoot,"win-$Prefix-",$Dpi)
+        return @(Get-ChildItem -LiteralPath $rasterRoot -File -Filter "win-$Prefix-*.png" | Sort-Object Name | ForEach-Object { $_.FullName })
+    } catch { throw "WindowsでPDFを画像化できません。$($_.Exception.Message)" }
 }
 
 try {
     if (-not ('ReportBinderDiffEngine' -as [type])) {
-        Add-Type -Path $engineSource -ReferencedAssemblies @('System.Drawing')
+        Import-RbEngine DiffImageEngine
     }
 
-    $beforePages = @(Invoke-PdfRaster $BeforePdf 'before')
-    $afterPages = @(Invoke-PdfRaster $AfterPdf 'after')
+    if (!(Test-WinPdfEngine)) { throw 'Windows PDF 描画機能を利用できません。' }
+    $renderer = 'winrt-pdf'
+        $beforePages = @(Invoke-PdfRaster $BeforePdf 'before')
+        $afterPages = @(Invoke-PdfRaster $AfterPdf 'after')
     $pageCount = [Math]::Max($beforePages.Count, $afterPages.Count)
     if ($pageCount -eq 0) { throw '比較できるPDFページがありません。' }
 
@@ -87,6 +68,8 @@ try {
     }
     [ordered]@{
         ok = $true
+        renderer = $renderer
+        rasterKey = Get-PdfRasterKey $renderer $Dpi
         dpi = $Dpi
         threshold = $Threshold
         minimumRegionPixels = $MinimumRegionPixels

@@ -16,6 +16,7 @@
 $ErrorActionPreference = 'Stop'
 
 $Script:AppRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Script:AppRoot 'tools\PdfEngine.ps1')
 $Script:WebRoot = Join-Path $Script:AppRoot 'web'
 $Script:DefaultConfigPath = Join-Path $Script:AppRoot 'default-config.json'
 $Script:RuntimeVersion = 'legacy'
@@ -54,7 +55,6 @@ $Script:ClientAttached = $false
 $Script:LastHeartbeatUtc = [DateTime]::UtcNow
 $Script:ClientCloseNotifiedUtc = [DateTime]::MinValue
 $Script:ShutdownRequested = $false
-$Script:CachedJavaExe = ''
 # 配布共有のappフォルダー(runtime-version.json と同じ場所)。launch.ps1 だけが渡す。
 # server.ps1 の直接起動では空になる。開発ツリーを launch.ps1 から起動した場合は
 # 自身のルートが渡る(自己比較になり更新なしで収まるため害はない)。
@@ -121,19 +121,10 @@ $Script:OwnedExcelProcessId = 0
 # 実行中のジョブが「中止が要求されたか」を答えるスクリプトブロック。外部コマンドの
 # 待ちループがこれを1秒ごとに見る。ジョブ外では $null。
 $Script:NativeCancelProbe = $null
-# 外部コマンド(呼び先はすべて java)の上限。用途ごとに分ける。
-# 2026-08-10: 上限を導入した時点、9箇所すべてが既定の120秒で走っていた。120秒は
-# Word/PowerPoint の COM 変換に合わせた値で、java の実計算に流用できるものではない。
-# 分割はコード自身が2000ページのPDFを許容し、組版の出力先は共有フォルダーにもなる。
-# どちらも120秒に触れ得るのに、呼び出し側が時間切れと異常終了を区別していなかったため、
-# 健全な入力に「破損していないか確認してください」と表示していた。
-$Script:JavaProbeTimeoutSeconds = 30
+$Script:PythonProbeTimeoutSeconds = 30
 $Script:PdfSplitTimeoutSeconds = 900
 $Script:FinalComposeTimeoutSeconds = 900
-# 解析はPDF作成のクリティカルパス外(Invoke-PostRenderAnalysis)。上限を設けた元の理由が
-# ここの AWT 初期化の無限待ちなので、他より短く抑える。
-$Script:PdfAnalyzeTimeoutSeconds = 300
-$Script:FinalPdfComposerProfileVersion = 20260806
+$Script:FinalPdfComposerProfileVersion = 20261228
 $Script:RenderEnvironmentCache = $null
 $Script:RenderEnvironmentCompared = $false
 $Script:CurrentRenderEnvFingerprint = ''
@@ -142,11 +133,9 @@ $Script:CurrentRenderEnvInfo = $null
 # まとめて行うため、$Script:CurrentRenderEnvFingerprint は最後に変換した原稿の値になっている。
 $Script:RenderEnvironmentByVersion = @{}
 $Script:LastRenderAttempt = $null
-$Script:PdfPageAnalyzerVersion = 1
+$Script:PdfPageAnalyzerVersion = 3
 $Script:SourceAdapterContractVersion = 1
-$Script:JavaRuntimeSignature = ''
 $Script:PendingAnalysis = $null
-$Script:PdfPageAnalyzerAvailable = $null
 $Script:AutoSchedulerProcessId = 0
 $Script:AutoSchedulerProcess = $null
 $Script:AutoSchedulerControlPath = ''
@@ -224,22 +213,11 @@ function Invoke-NativeCapture([string]$FilePath, [string[]]$ArgumentList, [int]$
     # V5-P3: Windows PowerShell 5.1 では、ネイティブコマンドの stderr を 2>&1 で取り込むと
     # ErrorRecord としてパイプラインに流れ、$ErrorActionPreference='Stop' の下では
     # NativeCommandError の例外になる。
-    # PDFBox は日本語フォントを含むPDFで警告(Format 14 cmap table ...)を stderr に出すため、
-    # 解析や組版が成功していても呼び出し側が「失敗」と誤認していた。
-    #
-    # 2026-08-09: 従来は `& $FilePath @args 2>&1 | ...` で待っており、待ち時間の上限が
-    # 無かった。この関数の呼び出し先はすべて java で、その1つ PdfPageAnalyzer は PDF を
-    # ラスタライズするため Windows では -Djava.awt.headless=true を付けても AWT の
-    # ツールキット(sun.awt.windows.WToolkit)を生成する。その初期化はウィンドウ
-    # ステーションが使えないと上限なしで待ち続けるため、CIのように対話デスクトップが
-    # 不安定な環境では java が永久に返らず、呼び出し元ごと固まっていた。
-    # ProcessStartInfo で直接起動し、上限を過ぎたらプロセスツリーごと終了させる。
-    # 解析は「PDF作成のクリティカルパスの外」(Invoke-PostRenderAnalysis を参照)なので、
-    # 例外ではなく exitCode 非0 として返し、呼び出し元の既存の失敗処理に載せる。
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = ConvertTo-NativeArgumentString $ArgumentList
     $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -918,6 +896,10 @@ function New-Slug([string]$Text) {
     $base = [regex]::Replace($base, '[^a-z0-9]+', '-')
     $base = $base.Trim('-')
     if ([string]::IsNullOrWhiteSpace($base)) { $base = 'item' }
+    # Reserve nine characters for the separator and hash. Keep existing short IDs stable.
+    if ($base.Length -gt 23) {
+        return $base.Substring(0, 20) + '-' + (Get-Sha256Text $Text).Substring(7, 8)
+    }
     $sha1 = [System.Security.Cryptography.SHA1]::Create()
     $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
     $hash = ([BitConverter]::ToString($sha1.ComputeHash($bytes))).Replace('-', '').Substring(0, 8).ToLowerInvariant()
@@ -2396,7 +2378,7 @@ function Sync-StructureV3FromLegacy($Structure, [string]$Language = '') {
             $extension = [IO.Path]::GetExtension([string](Get-DataProperty $wb 'relativePath' '')).ToLowerInvariant()
             $sourceType = $(if ($extension -eq '.pdf') { 'pdf' } elseif ($extension -eq '.docx') { 'word' } elseif ($extension -eq '.pptx') { 'powerpoint' } else { 'excel' })
         }
-        $defaultAdapterId = $(if ($sourceType -eq 'pdf') { 'pdfbox-import-v1' } elseif ($sourceType -eq 'word') { 'word-com-v1' } elseif ($sourceType -eq 'powerpoint') { 'powerpoint-com-v1' } else { 'excel-com-v1' })
+        $defaultAdapterId = $(if ($sourceType -eq 'pdf') { 'python-import-v1' } elseif ($sourceType -eq 'word') { 'word-com-v1' } elseif ($sourceType -eq 'powerpoint') { 'powerpoint-com-v1' } else { 'excel-com-v1' })
         $savedPackId = [string](Get-DataProperty $wb 'packId' (Get-DataProperty $old 'packId' ''))
         if ([string]::IsNullOrWhiteSpace($savedPackId) -or -not $oldPackMap.ContainsKey($savedPackId)) { $savedPackId = Get-BuiltinPackId $category }
         Set-NoteProperty $wb 'packId' $savedPackId
@@ -2440,7 +2422,7 @@ function Sync-StructureV3FromLegacy($Structure, [string]$Language = '') {
         $packId = if ($null -ne $source) { [string]$source.packId } else { Get-BuiltinPackId 'ecm' }
         $sourceType = if ($null -ne $source) { [string](Get-DataProperty $source 'sourceType' 'excel') } else { 'excel' }
         $unitKind = if ($sourceType -eq 'pdf') { 'pdf-page' } elseif ($sourceType -eq 'word') { 'document-page' } elseif ($sourceType -eq 'powerpoint') { 'slide' } else { 'worksheet' }
-        $adapterId = if ($sourceType -eq 'pdf') { 'pdfbox-import-v1' } elseif ($sourceType -eq 'word') { 'word-com-v1' } elseif ($sourceType -eq 'powerpoint') { 'powerpoint-com-v1' } else { 'excel-com-v1' }
+        $adapterId = if ($sourceType -eq 'pdf') { 'python-import-v1' } elseif ($sourceType -eq 'word') { 'word-com-v1' } elseif ($sourceType -eq 'powerpoint') { 'powerpoint-com-v1' } else { 'excel-com-v1' }
         $versionId = if ($null -ne $source) { [string]$source.lastRenderedVersionId } else { '' }
         $snapshotId = if ($null -ne $source) { [string]$source.lastRenderedSnapshotId } else { '' }
         $relativePdf = [string](Get-DataProperty $page 'contentPdf' ''); $artifactId = ''
@@ -3166,50 +3148,44 @@ function Test-PdfMagic([string]$PdfPath) {
     } catch { return $false } finally { if ($stream) { $stream.Dispose() } }
 }
 
+function Resolve-PdfPython {
+    $path = Join-Path $Script:AppRoot 'lib\python\python.exe'
+    if (![IO.File]::Exists($path)) { throw '同梱Pythonが見つかりません。app\tools\install-thirdparty.ps1 で修復してください。' }
+    return $path
+}
+
+function Invoke-PdfEngine([string[]]$Options, [int]$TimeoutSeconds) {
+    $engine = Join-Path $Script:AppRoot 'tools\pdf_engine.py'
+    $run = Invoke-NativeCapture (Resolve-PdfPython) (@('-B',$engine) + $Options) $TimeoutSeconds
+    if ($run.timedOut) { throw ('PDFの処理が{0}分以内に終わりませんでした。原稿を分割してお試しください。' -f [int]($TimeoutSeconds / 60)) }
+    try { $result = $run.text | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "同梱Pythonの実行に失敗しました。$($run.text)" }
+    if ($run.exitCode -ne 0 -or !$result.ok) {
+        $prefix = if ($Options[0] -eq 'compose') { 'PDF組版に失敗しました。' } else { '' }
+        throw [ArgumentException]::new("$prefix$($result.message) [$($result.code)] $($result.detail)")
+    }
+    return $result
+}
+
 function Invoke-PdfSourceSplit([string]$PdfPath, [string]$OutputDir) {
-    if (-not (Test-Path -LiteralPath $PdfPath)) { throw "PDF原稿が見つかりません: $PdfPath" }
-    if (-not (Test-PdfMagic $PdfPath)) { throw 'PDFのファイル形式を確認できません。拡張子だけがPDFになっていないか確認してください。' }
-    $tool = Get-PdfBatchToolInfo
-    if ($null -eq $tool) { throw 'PDF原稿の取り込みに必要なPDFBoxまたはJava Runtimeが見つかりません。' }
-    if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
-    $prefix = Join-Path $OutputDir 'page'
-    $pdfboxJar = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
-    $run = Invoke-NativeCapture ([string]$tool.javaExe) @('-jar', $pdfboxJar, 'PDFSplit', '-split', '1', '-outputPrefix', $prefix, $PdfPath) $Script:PdfSplitTimeoutSeconds
-    $message = [string]$run.text
-    # 時間切れを異常終了と混ぜない。健全な大きいPDFに「破損」と言ってしまうと、
-    # 利用者は打つ手が無くなる。
-    if ($run.timedOut) {
-        throw ('このPDFの読み込みが{0}分以内に終わりませんでした。ページ数の多いPDFは分割してから登録してください。' -f [int]($Script:PdfSplitTimeoutSeconds / 60))
+    $info = Invoke-PdfEngine @('split','--source',$PdfPath,'--directory',$OutputDir) $Script:PdfSplitTimeoutSeconds
+    $pages = for ($i=1; $i -le $info.pageCount; $i++) {
+        $file = Join-Path $OutputDir "page-$i.pdf"
+        [pscustomobject]@{pageNumber=$i; sheetName="Page $i"; sheetIndex=$i; detectedTitle="Page $i"; pdf=$file; pageCount=1; warnings=@()}
     }
-    if ([int]$run.exitCode -ne 0) {
-        if ($message -match 'password|encrypted|decrypt|InvalidPassword') { throw 'パスワード保護されたPDFは登録できません。保護を解除したPDFを使用してください。' }
-        throw ('PDFを安全に読み込めませんでした。破損していないか確認してください。' + $(if ($message) { " 詳細: $message" } else { '' }))
-    }
-    $files = @(Get-ChildItem -LiteralPath $OutputDir -File -Filter 'page*.pdf' -ErrorAction SilentlyContinue | Sort-Object {
-        $m = [regex]::Match($_.BaseName, '(\d+)$'); if ($m.Success) { [int]$m.Groups[1].Value } else { [int]::MaxValue }
-    }, Name)
-    if ($files.Count -eq 0) { throw 'PDFに取り込み可能なページがありません。' }
-    if ($files.Count -gt 2000) { throw '2000ページを超えるPDFは登録できません。分割してから登録してください。' }
-    $pages = @(); $number = 0
-    foreach ($file in $files) {
-        $number++
-        if ($file.Length -le 0 -or -not (Test-PdfMagic $file.FullName)) { throw "PDFの $number ページ目を取り込めませんでした。" }
-        $pages += [pscustomobject][ordered]@{ pageNumber = $number; sheetName = "Page $number"; sheetIndex = $number; detectedTitle = "Page $number"; pdf = $file.FullName; pageCount = 1; warnings = @() }
-    }
-    return [pscustomobject][ordered]@{ ok = $true; pageCount = $pages.Count; pages = @($pages); message = $message }
+    return [pscustomobject]@{ok=$true; renderer='python-stdlib-v1'; pageCount=$info.pageCount; pages=@($pages); message=''}
 }
 
 function Inspect-PdfSourceFile([string]$PdfPath) {
-    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('reportbinder-pdf-inspect-' + (New-RbId))
-    try {
-        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-        $split = Invoke-PdfSourceSplit $PdfPath $tmpDir
-        return [pscustomobject][ordered]@{
-            pageCount = [int]$split.pageCount
-            units = @($split.pages | ForEach-Object { [pscustomobject][ordered]@{ unitKind = 'pdf-page'; sourceKey = "page:$([int]$_.pageNumber)"; title = "Page $([int]$_.pageNumber)"; sourceIndex = [int]$_.pageNumber } })
-            warnings = @()
-        }
-    } finally { if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } }
+    $info = Invoke-PdfEngine @('inspect','--source',$PdfPath) $Script:PdfSplitTimeoutSeconds
+    if ($info.pageCount -gt 2000) { throw 'PDFのページ数は1～2000ページにしてください。' }
+    if (!(Test-WinPdfEngine $PdfPath)) { throw 'Windows PDF 描画機能を利用できません。' }
+    $native = [WinPdfEngine]::InspectPdf($PdfPath,2000)
+    if (!$native.ok -or $info.pageCount -ne $native.pageCount) { throw "WindowsでPDFを描画できません。PDFとして印刷してから登録してください。$($native.message)" }
+    $units = for ($i=1; $i -le $info.pageCount; $i++) {
+        [pscustomobject][ordered]@{ unitKind='pdf-page'; sourceKey="page:$i"; title="Page $i"; sourceIndex=$i }
+    }
+    return [pscustomobject]@{renderer='winrt-pdf'; pageCount=$info.pageCount; units=@($units); warnings=@()}
 }
 
 function Inspect-WordSourceFile([string]$DocxPath) {
@@ -3407,7 +3383,7 @@ function Get-SourceAdapterDescriptor([string]$SourceType) {
         return [pscustomobject][ordered]@{
             contractVersion = $Script:SourceAdapterContractVersion
             sourceType = 'pdf'
-            adapterId = 'pdfbox-import-v1'
+            adapterId = 'python-import-v1'
             adapterVersion = 1
             extensions = @('.pdf')
             unitKind = 'pdf-page'
@@ -4075,7 +4051,7 @@ function New-PdfSourceObject([string]$RelativePath, [string]$Language, [string]$
     $id = $(if (-not [string]::IsNullOrWhiteSpace($categoryNormalized)) { "$categoryNormalized-pdf-$baseId" } else { "pdf-$baseId" })
     return [ordered]@{
         workbookId = $id; language = $Language; fileName = $item.Name; relativePath = $RelativePath; displayName = $item.Name
-        category = $categoryNormalized; sourceType = 'pdf'; adapterId = 'pdfbox-import-v1'; sourcePageCount = $PageCount
+        category = $categoryNormalized; sourceType = 'pdf'; adapterId = 'python-import-v1'; sourcePageCount = $PageCount
         currentExcelModifiedAt = $item.LastWriteTime.ToString('yyyy-MM-ddTHH:mm:sszzz')
         currentExcelLastWriteUtcTicks = [string]$item.LastWriteTimeUtc.Ticks; currentExcelSize = $item.Length; currentExcelHash = $hash
         lastRenderedVersionId = $null; lastRenderedExcelHash = $null; lastRenderedAt = $null; lastRenderedSheets = @(); lastRenderedSheetFingerprint = ''
@@ -5091,19 +5067,21 @@ function ConvertTo-HumanFriendlyError($ErrorInput, [string]$Context = 'general',
         $code = 'access-denied'
         $message = $(if ($Context -eq 'output') { '保存先のフォルダーまたはPDFに書き込めませんでした。フォルダーのアクセス権と、PDFが読み取り専用になっていないかを確認してから、もう一度「作成」を押してください。' }
             else { "${subject}を読み書きする権限がありません。ファイルのアクセス権と、読み取り専用になっていないかを確認してから、もう一度お試しください。" })
-    } elseif ($raw -match 'パスワード保護されたPDF|InvalidPasswordException|Cannot decrypt PDF|PDF.*(encrypted|password)') {
-        $code = 'encrypted-pdf'
-        $message = "${subject}はパスワードで保護されたPDFのため取り込めません。保護を解除したPDFを保存し直してから、もう一度お試しください。"
-    } elseif ($raw -match 'Java Runtimeが見つかりません') {
-        $code = 'java-missing'
-        $message = 'PDFの処理に必要な部品（Java）がアプリのフォルダーに見当たりません。ReportBinderのフォルダー一式を配布元からコピーし直してください。'
-    } elseif ($raw -match 'OutOfMemoryError|Java heap space|GC overhead limit') {
+    } elseif ($raw -match '同梱Python') {
+        $code = 'python-missing'
+        $message = '同梱Pythonを確認できません。app\tools\install-thirdparty.ps1 で修復してください。'
+    } elseif ($raw -match 'MemoryError|OutOfMemory') {
         $code = 'out-of-memory'
         $message = $(if ($Context -eq 'output') { 'ページ数や容量が大きく、PDFの作成に必要なメモリが足りませんでした。ほかのアプリを閉じるか、出力先を分けてページ数を減らしてから、もう一度「作成」を押してください。' }
             else { "${subject}が大きく、変換に必要なメモリが足りませんでした。ほかのアプリを閉じるか、原稿を分割してから、もう一度お試しください。" })
-    } elseif ($raw -match 'PDFBox組版に失敗') {
+    } elseif ($raw -match 'PDF組版に失敗') {
         $code = 'compose-failed'
         $message = '変換済みのページをまとめて提出用PDFにする処理に失敗しました。原稿をもう一度PDFに変換してから、「作成」を押し直してください。'
+    } elseif ($raw -match '\[(ENCRYPTED_PDF|UNSUPPORTED_PDF|CORRUPT_PDF)\]') {
+        $code = $Matches[1]
+        # 一括登録では画面側が relativePath からファイル名を付ける。
+        $message = ($raw -split ' \[')[0]
+        if ($Context -ne 'register') { $message = $subject + '：' + $message }
     } elseif ($raw -match 'PDFを安全に読み込めませんでした|PDFのファイル形式を確認できません') {
         $code = 'open-failed'
         $message = $(if ($raw -match '^PDFのファイル形式を確認できません') { $raw.Trim() }
@@ -5728,18 +5706,7 @@ function Apply-StandardPrintSettings($Worksheet, $Excel = $null, [bool]$DeferPri
     }
 }
 
-function Get-PdfBatchToolInfo {
-    $composerJar = Join-Path $Script:AppRoot 'lib\pdfbox\ReportPdfComposer.jar'
-    $pdfboxJar = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
-    if (-not (Test-Path -LiteralPath $composerJar)) { return $null }
-    if (-not (Test-Path -LiteralPath $pdfboxJar)) { return $null }
-    try { $javaExe = Resolve-JavaExe } catch { return $null }
-    return [ordered]@{ javaExe = $javaExe; classPath = "$composerJar;$pdfboxJar" }
-}
-
 function Split-BatchPdfToSheets([string]$BatchPdf, $SheetInfos, [string]$TmpDir) {
-    $tool = Get-PdfBatchToolInfo
-    if ($null -eq $tool) { return [ordered]@{ ok = $false; reason = 'pdfbox-unavailable'; message = 'PDFBox/Javaがないため一括PDF分割を使いません。' } }
     $mapPath = Join-Path $TmpDir 'batch-split-map.tsv'
     $lines = New-Object System.Collections.Generic.List[string]
     $pageNo = 1
@@ -5751,13 +5718,9 @@ function Split-BatchPdfToSheets([string]$BatchPdf, $SheetInfos, [string]$TmpDir)
         $pageNo++
     }
     Write-Utf8NoBomFile $mapPath ([string]::Join("`n", $lines))
-    $run = Invoke-NativeCapture ([string]$tool.javaExe) @('-cp', [string]$tool.classPath, 'BatchPdfSplitter', '--source', $BatchPdf, '--map', $mapPath) $Script:PdfSplitTimeoutSeconds
-    $output = @($run.output)
-    $global:LASTEXITCODE = [int]$run.exitCode
-    $exit = $LASTEXITCODE
-    $outputText = ($output -join "`n")
-    if ($run.timedOut) { return [ordered]@{ ok = $false; reason = 'split-timeout'; message = ('PDFの分割が{0}分以内に終わりませんでした。' -f [int]($Script:PdfSplitTimeoutSeconds / 60)) } }
-    if ($exit -ne 0) { return [ordered]@{ ok = $false; reason = 'split-failed'; message = $outputText } }
+    try { [void](Invoke-PdfEngine @('split-batch','--source',$BatchPdf,'--map',$mapPath) $Script:PdfSplitTimeoutSeconds) }
+    catch { return [ordered]@{ ok=$false; reason='split-failed'; message=$_.Exception.Message } }
+    $outputText = ''
     foreach ($info in @($SheetInfos)) {
         if (-not (Test-Path -LiteralPath ([string]$info.outPdf))) { return [ordered]@{ ok = $false; reason = 'split-missing-output'; message = "分割後PDFが見つかりません: $($info.outPdf)" } }
         try {
@@ -5770,7 +5733,6 @@ function Split-BatchPdfToSheets([string]$BatchPdf, $SheetInfos, [string]$TmpDir)
 function Export-WorkbookSheetsToPdfBatch($Excel, $Workbook, $SheetInfos, [string]$TmpDir) {
     $infos = @($SheetInfos)
     if ($infos.Count -le 1) { return [ordered]@{ ok = $false; reason = 'single-sheet'; message = '1シートのため一括PDF化しません。' } }
-    if ($null -eq (Get-PdfBatchToolInfo)) { return [ordered]@{ ok = $false; reason = 'pdfbox-unavailable'; message = 'PDFBox/Javaがないため従来方式でPDF化します。' } }
 
     $batchPdf = Join-Path $TmpDir 'batch-workbook.pdf'
     if (Test-Path -LiteralPath $batchPdf) { Remove-Item -LiteralPath $batchPdf -Force -ErrorAction SilentlyContinue }
@@ -5816,14 +5778,16 @@ function Export-WorkbookSheetsToPdfBatch($Excel, $Workbook, $SheetInfos, [string
 
 
 function Wait-ForPdfOutput([string]$PdfPath, [string]$SheetName) {
-    for ($i = 0; $i -lt 80; $i++) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $delays = @(20,40,80,150,250)
+    for ($i = 0; $timer.ElapsedMilliseconds -lt 20000; $i++) {
         if (Test-Path -LiteralPath $PdfPath) {
             try {
                 $item = Get-Item -LiteralPath $PdfPath
                 if ($item.Length -gt 0) { return $item }
             } catch { }
         }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds ([Math]::Max(0,[Math]::Min([int](20000-$timer.ElapsedMilliseconds),$delays[[Math]::Min(4,$i)])))
     }
     if (-not (Test-Path -LiteralPath $PdfPath)) { throw "ExcelからPDFが出力されませんでした: シート $SheetName" }
     $item2 = Get-Item -LiteralPath $PdfPath
@@ -5876,16 +5840,22 @@ function Get-PdfPageCount([string]$PdfPath) {
         if ($Script:PdfPageCountCache.ContainsKey($key)) { return [int]$Script:PdfPageCountCache[$key] }
     } catch { $key = '' }
     try {
-        $bytes = [IO.File]::ReadAllBytes($PdfPath)
-        $text = [Text.Encoding]::ASCII.GetString($bytes)
-        $count = ([regex]::Matches($text, '/Type\s*/Page(?!s)\b')).Count
-        if ($count -lt 1) { $count = 1 }
+        $count = [int](Inspect-PdfSourceFile $PdfPath).pageCount
+    } catch {
+        # Page-count hints are only used for existing artifacts without metadata.
+        try {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($PdfPath))
+            return [Math]::Max(1, [regex]::Matches($text, '/Type\s*/Page(?!s)\b').Count)
+        } catch { return 1 }
+    }
+    if ($count -gt 0) {
         if ($key) {
             if ($Script:PdfPageCountCache.Count -ge $Script:PdfPageCountCacheLimit) { $Script:PdfPageCountCache.Clear() }
             $Script:PdfPageCountCache[$key] = $count
         }
         return $count
-    } catch { return 1 }
+    }
+    return 1
 }
 
 
@@ -6084,11 +6054,11 @@ function Get-CachedRenderEnvironment($Excel) {
     return $Script:RenderEnvironmentCache
 }
 
-function Get-RenderEnvironmentFingerprint($EnvInfo) {
+function Get-RenderEnvironmentFingerprint($EnvInfo, [string]$Renderer = '') {
     # V5-§6.4: 画像ハッシュの比較可否を左右する要素だけを指紋にする。
     # pcName / userName は診断情報であり、比較の主判定には含めない
     # (別PCでも環境が同等なら同じPDFになりうるため)。
-    if ($null -eq $EnvInfo) { return '' }
+    if ($null -eq $EnvInfo) { $EnvInfo = @{} }
     $parts = @(
         'excelVersion=' + [string](Get-DataProperty $EnvInfo 'excelVersion' '')
         'osVersion='    + [string](Get-DataProperty $EnvInfo 'osVersion' '')
@@ -6097,18 +6067,16 @@ function Get-RenderEnvironmentFingerprint($EnvInfo) {
         'msgothic='     + [string](Get-DataProperty $EnvInfo 'hasMsgothic' $false)
         'printProfile=' + [string]$Script:ExcelPrintProfileVersion
     )
-    # V5-P1: 画像ハッシュは PDFBox / Java / 解析方式 / DPI / 色にも依存する。
+    # 描画方式、DPI、色を指紋に含める。
     # これらを含めないと、方式を変えても指紋が一致して互換性のないハッシュを直接比較してしまう。
     try {
-        $vp = Get-VisualHashProfile
-        $parts += ('pdfBox=' + [string](Get-DataProperty $vp 'pdfBoxVersion' ''))
+        $vp = Get-VisualHashProfile $Renderer
+        $parts += ('renderer=' + $vp.renderer)
+        $parts += ('scale=' + $vp.effectiveScale)
         $parts += ('dpi=' + [string](Get-DataProperty $vp 'dpi' ''))
         $parts += ('color=' + [string](Get-DataProperty $vp 'colorMode' ''))
         $parts += ('profile=' + [string](Get-DataProperty $vp 'profileVersion' ''))
         $parts += ('analyzer=' + [string]$Script:PdfPageAnalyzerVersion)
-        # V5-P1(#11): Java の版を実際に採取して指紋へ含める(空のままだと Java 更新後も指紋が変わらず、
-        # 互換性のない画像ハッシュを直接比較してしまう)。
-        $parts += ('java=' + [string](Get-JavaRuntimeSignature))
     } catch { }
     return (Get-Sha256Text ($parts -join '|'))
 }
@@ -6569,7 +6537,7 @@ function Render-PdfSource([string]$Language, [string]$SourceId, [scriptblock]$Pr
                         Set-NoteProperty $page[0] 'status' 'rendered'; Set-NoteProperty $page[0] 'warnings' @(); Set-NoteProperty $page[0] 'updatedAt' (New-NowIso)
                     }
                 }
-                Set-NoteProperty $w 'sourceType' 'pdf'; Set-NoteProperty $w 'adapterId' 'pdfbox-import-v1'; Set-NoteProperty $w 'sourcePageCount' ([int]$split.pageCount)
+                Set-NoteProperty $w 'sourceType' 'pdf'; Set-NoteProperty $w 'adapterId' 'python-import-v1'; Set-NoteProperty $w 'sourcePageCount' ([int]$split.pageCount)
                 Set-NoteProperty $w 'lastRenderedVersionId' $versionId; Set-NoteProperty $w 'lastRenderedSnapshotId' $SourceSnapshotId
                 Set-NoteProperty $w 'lastRenderedExcelHash' $sourceHash; Set-NoteProperty $w 'lastRenderedAt' (New-NowIso)
                 Set-NoteProperty $w 'renderProfileVersion' $Script:PdfImportProfileVersion; Set-WorkbookRenderedSheetSnapshot $w (Get-DataProperty $sync 'sheetNames' @())
@@ -6582,13 +6550,13 @@ function Render-PdfSource([string]$Language, [string]$SourceId, [scriptblock]$Pr
                 Mark-VolumeNeedsRebuild $st $Language $cat $vols 'render' 'PDF原稿を1件取り込みました'
                 return $sync
             }
-            $Script:CurrentRenderEnvFingerprint = Get-Sha256Text "pdfbox-import|$($Script:PdfImportProfileVersion)"
-            $Script:CurrentRenderEnvInfo = [ordered]@{ adapterId = 'pdfbox-import-v1'; profileVersion = $Script:PdfImportProfileVersion }
+            $Script:CurrentRenderEnvFingerprint = Get-Sha256Text "python-import|$($Script:PdfImportProfileVersion)"
+            $Script:CurrentRenderEnvInfo = [ordered]@{ adapterId = 'python-import-v1'; profileVersion = $Script:PdfImportProfileVersion }
             Register-RenderEnvironment $SourceId $versionId
             $Script:PendingAnalysis = [ordered]@{ language = $Language; workbookId = $SourceId; snapshotId = [string]$SourceSnapshotId; versionId = $versionId; rendered = $rendered }
             Remove-WorkbookContentPdfs $workspace $SourceId $versionId
             $success = $true
-            return [ordered]@{ workbookId = $SourceId; sourceId = $SourceId; sourceType = 'pdf'; adapterId = 'pdfbox-import-v1'; versionId = $versionId; rendered = @($rendered); warnings = @(); steps = @('PDFをページ単位で取り込み'); sheetSync = $pageSync }
+            return [ordered]@{ workbookId = $SourceId; sourceId = $SourceId; sourceType = 'pdf'; adapterId = 'python-import-v1'; versionId = $versionId; rendered = @($rendered); warnings = @(); steps = @('PDFをページ単位で取り込み'); sheetSync = $pageSync }
         } finally {
             if (-not $success -and (Test-Path -LiteralPath $contentDir)) { Remove-Item -LiteralPath $contentDir -Recurse -Force -ErrorAction SilentlyContinue }
             if (-not [string]::IsNullOrWhiteSpace($ephemeralCaptureId)) { Remove-EphemeralCopy $Language $ephemeralCaptureId }
@@ -6615,7 +6583,7 @@ function Render-PdfSnapshotForComparison([string]$Language, [string]$SourceId, [
                 $name = "Page $([int]$pageInfo.pageNumber)"
                 $sheets += @{ sheetName = $name; pdf = [string]$pageInfo.pdf; rasterDirectory = (Get-RenderRasterSheetDir $Language $SourceId $SnapshotId $versionId $name) }
             }
-            $Script:CurrentRenderEnvFingerprint = Get-Sha256Text "pdfbox-import|$($Script:PdfImportProfileVersion)"
+            $Script:CurrentRenderEnvFingerprint = Get-Sha256Text "python-import|$($Script:PdfImportProfileVersion)"
             $analysis = Invoke-PdfPageAnalyzer $sheets
             if ($null -eq $analysis -or -not [bool]$analysis.ok) { return [ordered]@{ ok = $false; reason = 'analyze-failed' } }
             Write-RenderRecord $Language $SourceId $SnapshotId $versionId 'comparison' $true ([pscustomobject]$analysis.result)
@@ -7086,7 +7054,7 @@ function Render-Workbook([string]$Language, [string]$WorkbookId, $SharedExcel = 
                 } else {
                     $reason = [string](Get-DataProperty $batchResult 'reason' '')
                     $msg = [string](Get-DataProperty $batchResult 'message' '')
-                    if ($reason -ne 'single-sheet' -and $reason -ne 'pdfbox-unavailable') {
+                    if ($reason -ne 'single-sheet') {
                         $warnings += "一括PDF化を使えなかったため従来方式で続行します: $msg"
                     }
                 }
@@ -8144,7 +8112,7 @@ function Invoke-RenderJobFromFile([string]$JobPath) {
     $excelStartupError = ''
     $renderLoopSucceeded = $false
     $jobCancelled = $false
-    # 外部コマンドの待ちからも中止要求が見えるようにする。これが無いと、java の待ちに
+    # 外部コマンドの待ちからも中止要求が見えるようにする。これが無いと、Python の待ちに
     # 入っている間は上限(最大15分)まで中止が効かない。
     $Script:NativeCancelProbe = { Test-RenderJobCancellationRequested $language $jobId }.GetNewClosure()
     try {
@@ -8713,50 +8681,6 @@ function Sort-PagesByNumericSheet([string]$Language, $Body) {
     } $baseLayout $requestedScope
 }
 
-function Resolve-JavaExe {
-    # 一度見つかったパスはキャッシュする(共有フォルダ上のTest-Pathの瞬断対策も兼ねる)。
-    if (-not [string]::IsNullOrWhiteSpace($Script:CachedJavaExe)) { return $Script:CachedJavaExe }
-    # Prefer a local portable runtime installed by app\tools\install-thirdparty.cmd.
-    $direct = Join-Path $Script:AppRoot 'lib\java\bin\java.exe'
-    # ネットワーク共有では Test-Path がウイルススキャン等で一時的に false になることがあるためリトライする。
-    for ($javaAttempt = 1; $javaAttempt -le 3; $javaAttempt++) {
-        if (Test-Path -LiteralPath $direct) { $Script:CachedJavaExe = $direct; return $direct }
-        if ($javaAttempt -lt 3) { Start-Sleep -Seconds 2 }
-    }
-    $javaRoot = Join-Path $Script:AppRoot 'lib\java'
-    if (Test-Path -LiteralPath $javaRoot) {
-        $found = @(Get-ChildItem -LiteralPath $javaRoot -Filter java.exe -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '[\\/]bin[\\/]java\.exe$' } |
-            Sort-Object FullName |
-            Select-Object -First 1)
-        if ($found.Count -gt 0) { return [string]$found[0].FullName }
-    }
-    $cmd = Get-Command java.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return [string]$cmd.Source }
-    $cmd2 = Get-Command java -ErrorAction SilentlyContinue
-    if ($cmd2) { return [string]$cmd2.Source }
-    throw ("提出用PDFの作成に必要なJava Runtimeが見つかりません(探した場所: {0})。この場所にjava.exeがあるのにこのエラーが出る場合は、server.ps1の置き場所(AppRoot)がずれています。app\logs\startup-*-latest.log の AppRoot 行を確認してください。java.exe自体がない場合は app\tools\install-thirdparty.cmd を実行してから、もう一度PDFを出力してください。" -f $direct)
-}
-
-function Get-JavaRuntimeSignature {
-    # V5-P1(#11): 画像ハッシュの環境指紋に含める Java 版の署名。
-    # `java -version` の出力(バージョン+ビルド)を採取してハッシュ化し、Java 更新で必ず値が変わるようにする。
-    if (-not [string]::IsNullOrWhiteSpace($Script:JavaRuntimeSignature)) { return $Script:JavaRuntimeSignature }
-    $sig = 'unknown'
-    try {
-        $java = Resolve-JavaExe
-        # `java -version` はバージョン情報を stderr に出すため 2>&1 で取り込む。
-        $probe = Invoke-NativeCapture $java @('-version') $Script:JavaProbeTimeoutSeconds
-        $out = [string]$probe.text
-        $norm = ($out -replace '\s+', ' ').Trim()
-        # 起動に失敗すると例外メッセージが text として返る。それを版の署名にすると、
-        # 実行できないJavaの「版が変わった」を延々と記録し続けることになる。
-        if ([int]$probe.exitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($norm)) { $sig = (Get-Sha256Text $norm).Substring(0, 16) }
-    } catch { $sig = 'unknown' }
-    $Script:JavaRuntimeSignature = $sig
-    return $sig
-}
-
 function Get-Sha256Text([string]$Text) {
     $sha=[Security.Cryptography.SHA256]::Create();try{$bytes=[Text.Encoding]::UTF8.GetBytes($Text);return 'sha256:'+([BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant())}finally{$sha.Dispose()}
 }
@@ -8949,7 +8873,7 @@ function Get-FinalBuildInputSnapshot($Structure,[string]$Language,[string]$Volum
         $normalized=($rel -replace '\\','/').ToLowerInvariant();$fpPages.Add([ordered]@{pageId=$pageId;itemId=[string](Get-DataProperty $item 'itemId' $pageId);order=[double]$p.order;enabled=[bool]$p.enabled;volume=[string]$p.volume;title=$title;pageRange=$range;numberingMode=[string]$p.numberingMode;contentPdf=$normalized;contentPdfSize=$size;contentPdfLastWriteUtcTicks=$ticks;lastRenderedVersionId=[string]$wb.lastRenderedVersionId})
         if($full){$manifest.Add([ordered]@{pageId=$pageId;itemId=[string](Get-DataProperty $item 'itemId' $pageId);sourceId=[string]$p.workbookId;unitId=$unitId;artifactId=[string](Get-DataProperty $artifact 'artifactId' $artifactId);sourceType=$sourceType;sourceKey=$sourceKey;title=$title;bookmarkTitle=$bookmarkTitle;sectionId=$sectionId;sectionTitle=$sectionTitle;sourcePdf=$full;sourcePageStart=$rangeStart;sourcePageEnd=$rangeEnd;sourcePageCount=$sourcePageCount;numberingMode=[string]$p.numberingMode;punchShiftPt=(Convert-CmToPt 0.2)})}
     }
-    # 左右は出力先ごとの物理ページ番号の奇偶で決める（奇数＝右）。ReportPdfComposer.java の
+    # 左右は出力先ごとの物理ページ番号の奇偶で決める（奇数＝右）。pdf_engine.py の
     # パンチ穴シフトと同じ規則。1頁は台紙0の右、2・3頁は台紙1。指紋（fpPages）には入れない。
     $manifest=$manifest.ToArray();$fpPages=$fpPages.ToArray();$blockers=$blockers.ToArray()
     $physicalPages=New-Object 'System.Collections.Generic.List[object]';$outputPageNumber=0
@@ -9064,32 +8988,40 @@ function Get-PathFreeBytes([string]$Path) {
     } catch { return $null }
 }
 
+function Get-PdfRuntimeDiagnostics {
+    $pdfjsMain = Join-Path $Script:WebRoot 'pdfjs\pdf.min.mjs'
+    $pdfjsWorker = Join-Path $Script:WebRoot 'pdfjs\pdf.worker.min.mjs'
+    $winReady = Test-WinPdfEngine
+    $scale = if ($winReady) { [WinPdfEngine]::Scale() / 100.0 } else { 1 }
+    $winError = if (!$winReady) { 'Windows PDF 描画機能を利用できません。' }
+    $pythonPath = Join-Path $Script:AppRoot 'lib\python\python.exe'
+    $pythonVersion = ''
+    $pythonReady = $false
+    try {
+        $pythonProbe = Invoke-NativeCapture (Resolve-PdfPython) @('-B','-c','import sys,zlib,json;print(sys.version.split()[0])') $Script:PythonProbeTimeoutSeconds
+        $pythonVersion = ([string]$pythonProbe.text).Trim()
+        $pythonReady = ($pythonProbe.exitCode -eq 0 -and $pythonVersion -match '^3\.13\.14$' -and [IO.File]::Exists((Join-Path $Script:AppRoot 'tools\pdf_engine.py')))
+    } catch { $pythonReady = $false }
+    $pythonError = if (!$pythonReady) { '同梱Pythonまたは組版スクリプトを修復してください。' }
+    $engineReady = $pythonReady -and $winReady
+    return [ordered]@{
+        winPdf=[ordered]@{ready=$winReady;available=$winReady;version='Windows.Data.Pdf';scaleFactor=$scale;detail='Windows PDF 描画';error=$winError}
+        python=[ordered]@{ready=$pythonReady;available=[IO.File]::Exists($pythonPath);path=$pythonPath;version=$pythonVersion;detail='Python Embeddable';error=$pythonError}
+        pdfEngine=[ordered]@{ready=$engineReady;composer='python-stdlib-v1';rasterizer='winrt-pdf-v1';detail='PDF分割・結合・比較';error=$(if ($pythonError) {$pythonError} else {$winError})}
+        pdfjs=[ordered]@{ready=[bool]((Test-Path -LiteralPath $pdfjsMain) -and (Test-Path -LiteralPath $pdfjsWorker))}
+    }
+}
+
 function Get-SystemDiagnostics([string]$Language) {
     $excel = Get-OfficeApplicationDiagnostic 'Excel.Application' 'Microsoft Excel'
     $word = Get-OfficeApplicationDiagnostic 'Word.Application' 'Microsoft Word'
     $powerPoint = Get-OfficeApplicationDiagnostic 'PowerPoint.Application' 'Microsoft PowerPoint'
-    $composer = Join-Path $Script:AppRoot 'lib\pdfbox\ReportPdfComposer.jar'
-    $pdfbox = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
-    $pdfjsMain = Join-Path $Script:WebRoot 'pdfjs\pdf.min.mjs'
-    $pdfjsWorker = Join-Path $Script:WebRoot 'pdfjs\pdf.worker.min.mjs'
-    $javaPath = ''; $javaVersion = ''; $javaReady = $false
-    # exitCode を見ずにテキストの有無だけで判定すると、実行を禁止されている java や
-    # 展開が不完全な同梱JREでも「使える」と診断してしまう。診断画面が最も頼られるのは
-    # まさにその場面なので、終了コードまで確認する。
-    try { $javaPath = Resolve-JavaExe; $javaProbe = Invoke-NativeCapture $javaPath @('-version') $Script:JavaProbeTimeoutSeconds; $javaVersion = ([string]$javaProbe.text -replace '\s+', ' ').Trim(); $javaReady = ([int]$javaProbe.exitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($javaVersion)) } catch { $javaVersion = $_.Exception.Message }
-    $coreReady = ($javaReady -and (Test-Path -LiteralPath $composer) -and (Test-Path -LiteralPath $pdfbox) -and (Test-Path -LiteralPath $pdfjsMain) -and (Test-Path -LiteralPath $pdfjsWorker))
+    $runtime = Get-PdfRuntimeDiagnostics
+    $coreReady = $runtime.pdfEngine.ready -and $runtime.pdfjs.ready
     $paths = Get-Paths
     $officeReady = ([bool]$excel.available -and [bool]$word.available -and [bool]$powerPoint.available)
     $overall = if (-not $coreReady) { 'blocked' } elseif ($officeReady) { 'ready' } else { 'limited' }
     $summary = if ($overall -eq 'ready') { 'Excel・Word・PowerPoint・PDF原稿を処理できます。' } elseif ($overall -eq 'limited') { 'PDF原稿は処理できます。Office原稿には対応が必要です。' } else { '実行依存ファイルが不足しているため、管理者による修復が必要です。' }
-    # blocked のときだけ「次に何をすればいいか」を添える。配布形態の一次情報は
-    # package-release.ps1 が配布物の根(AppRootの親)に書く release-manifest.json で、
-    # portableJavaIncluded / flavor('オンライン導入版'|'オフライン完結版'|'shared-folder-offline')
-    # を見る。lib\java の有無は判別に使えない。install-thirdparty.ps1 が構築の途中で
-    # フォルダーを作るため、オンライン版でも残ることがある。マニフェストが無いのは
-    # 開発ツリーだけなので、そのときに限り lib\java フォルダーの有無で推定する。
-    # マニフェストがあるのに読めない場合は誤った案内より出さない方が安全なので、
-    # 外側の catch で案内ごと省略する。AppRoot の確認に失敗しても診断自体は止めない。
     $advice = $null
     try {
         if ($overall -eq 'blocked') {
@@ -9100,15 +9032,8 @@ function Get-SystemDiagnostics([string]$Language) {
             }
             if ($null -ne $manifestText) {
                 $manifest = $manifestText | ConvertFrom-Json
-                if ($manifest -and ($manifest.PSObject.Properties['portableJavaIncluded'] -or $manifest.PSObject.Properties['flavor'])) {
-                    if ($manifest.PSObject.Properties['portableJavaIncluded']) { $pji = $manifest.portableJavaIncluded; $offlineEdition = ($pji -eq $true -or $pji -eq 'true') }
-                    else { $offlineEdition = (@('shared-folder-offline', 'オフライン完結版') -contains [string]$manifest.flavor) }
-                } else {
-                    $offlineEdition = Test-Path -LiteralPath (Join-Path $Script:AppRoot 'lib\java') -PathType Container
-                }
-            } else {
-                $offlineEdition = Test-Path -LiteralPath (Join-Path $Script:AppRoot 'lib\java') -PathType Container
-            }
+                $offlineEdition = $manifest.flavor -ne 'オンライン導入版'
+            } else { $offlineEdition = $false }
             if ($offlineEdition) {
                 $advice = [ordered]@{
                     kind='redistribute'
@@ -9130,11 +9055,7 @@ function Get-SystemDiagnostics([string]$Language) {
     $payload = [ordered]@{
         capturedAt = New-NowIso; language=$Language; status=$overall; summary=$summary
         office = [ordered]@{ minimumSupportedMajor=16; excel=$excel; word=$word; powerPoint=$powerPoint }
-        runtime = [ordered]@{
-            java=[ordered]@{ready=[bool]$javaReady;path=$javaPath;version=$javaVersion}
-            pdfbox=[ordered]@{ready=[bool]((Test-Path -LiteralPath $composer) -and (Test-Path -LiteralPath $pdfbox));composerBytes=$(if(Test-Path -LiteralPath $composer){(Get-Item -LiteralPath $composer).Length}else{0});libraryBytes=$(if(Test-Path -LiteralPath $pdfbox){(Get-Item -LiteralPath $pdfbox).Length}else{0})}
-            pdfjs=[ordered]@{ready=[bool]((Test-Path -LiteralPath $pdfjsMain) -and (Test-Path -LiteralPath $pdfjsWorker))}
-        }
+        runtime = $runtime
         storage = [ordered]@{
             configured=[bool](-not [string]::IsNullOrWhiteSpace([string]$paths.submissionDir)); submissionDir=[string]$paths.submissionDir; dataDir=[string]$paths.dataDir; outputDir=[string]$paths.outputDir
             dataFreeBytes=Get-PathFreeBytes ([string]$paths.dataDir); outputFreeBytes=Get-PathFreeBytes ([string]$paths.outputDir)
@@ -9408,10 +9329,10 @@ function Convert-PowerPointSplitPages($Split, [string]$ContentDir) {
         if ($number -le 0) { throw 'PowerPointのスライド番号を確認できませんでした。' }
         $name = "Slide $number"
         $sourcePath = [string](Get-DataProperty $pageInfo 'pdf' '')
-        if ([string]::IsNullOrWhiteSpace($sourcePath) -or -not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) { throw "PowerPointの $number スライド目を取り込めませんでした。" }
+        if ([string]::IsNullOrWhiteSpace($sourcePath) -or -not (Test-FileExistsCompat $sourcePath)) { throw "PowerPointの $number スライド目を取り込めませんでした。" }
         $destination = Join-Path $ContentDir ((Get-WorksheetStorageStem $name) + '.pdf')
         if (-not [IO.Path]::GetFullPath($sourcePath).Equals([IO.Path]::GetFullPath($destination), [StringComparison]::OrdinalIgnoreCase)) {
-            Move-Item -LiteralPath $sourcePath -Destination $destination -Force
+            Move-FileAtomicCompat $sourcePath $destination
         }
         $pages += [pscustomobject][ordered]@{
             pageNumber = $number; sheetName = $name; sheetIndex = $number; detectedTitle = $name
@@ -9456,7 +9377,7 @@ function Render-PowerPointSource([string]$Language, [string]$SourceId, [scriptbl
         $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('reportbinder-powerpoint-' + (New-RbId))
         $success = $false
         try {
-            New-Item -ItemType Directory -Path $contentDir -Force | Out-Null
+            [void][IO.Directory]::CreateDirectory((ConvertTo-Win32ExtendedPath $contentDir))
             New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
             $workPptx = Join-Path $tmpDir 'source.pptx'
             Copy-FileSharedRead $inputPath $workPptx
@@ -9865,10 +9786,6 @@ function Build-DocumentPackPdf([string]$Language, [string]$PackId, [string]$Targ
     try {
     return Invoke-WithLock $lockPath {
         $buildStartedAt = New-NowIso
-        $composerJar = Join-Path $Script:AppRoot 'lib\pdfbox\ReportPdfComposer.jar'
-        $pdfboxJar = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
-        if (-not (Test-Path -LiteralPath $composerJar)) { throw 'ReportPdfComposer.jar がありません。' }
-        if (-not (Test-Path -LiteralPath $pdfboxJar)) { throw 'pdfbox-app.jar がありません。' }
         $locked = Update-StructureLocked $Language {
             param($st)
             $numberingChanged = Update-DefaultNumberingPerVolume $Language $st ([string]$scope.packId)
@@ -9904,7 +9821,7 @@ function Build-DocumentPackPdf([string]$Language, [string]$PackId, [string]$Targ
         $manifest = [ordered]@{
             schemaVersion=3; language=$Language; packId=[string]$scope.packId; targetId=$TargetId; volume=$volume
             projectId=[string]$snapshotBefore.projectId; inputFingerprint=$fingerprint; outputPdf=$tempPath; createdAt=New-NowIso
-            document=$snapshotBefore.document; pageNumber=[ordered]@{font='Arial';fontSize=8;bottomPt=18;format='hyphenated';countHidden=$true}
+            document=$snapshotBefore.document; pageNumber=[ordered]@{font='Helvetica';fontSize=8;bottomPt=18;format='hyphenated';countHidden=$true}
             physicalPages=$snapshotBefore.physicalPages; pages=$snapshotBefore.manifestPages
         }
         $manifestPath = Join-Path $workspace ("exports\manifest_{0}_{1}.json" -f ([string]$scope.packId), $TargetId)
@@ -9916,10 +9833,7 @@ function Build-DocumentPackPdf([string]$Language, [string]$PackId, [string]$Targ
         $composeManifestPath = Join-Path $inputCopyDir 'compose-manifest.json'
         Write-JsonFile $composeManifestPath $composeManifest
         Report-FinalBuildPhase ('ページを結合しています（' + [string]$snapshotBefore.pageCount + 'ページ）')
-        $java = Resolve-JavaExe
-        $run = Invoke-NativeCapture $java @('-cp',"$composerJar;$pdfboxJar",'ReportPdfComposer','--manifest',$composeManifestPath) $Script:FinalComposeTimeoutSeconds
-        if ($run.timedOut) { throw ('PDFの結合が{0}分以内に終わりませんでした。出力先がネットワーク上のフォルダーの場合は、いったんPC内のフォルダーに出力してみてください。' -f [int]($Script:FinalComposeTimeoutSeconds / 60)) }
-        if ([int]$run.exitCode -ne 0) { throw "PDFBox組版に失敗しました。exit=$([int]$run.exitCode)`n$([string]$run.text)" }
+        [void](Invoke-PdfEngine @('compose','--manifest',$composeManifestPath) $Script:FinalComposeTimeoutSeconds)
         if (-not (Test-Path -LiteralPath $tempPath) -or (Get-Item -LiteralPath $tempPath).Length -le 0) { throw '提出用PDFを作成できませんでした。' }
         Report-FinalBuildPhase '出力先へ保存しています'
         $tempHash = New-Sha256 $tempPath
@@ -10476,6 +10390,16 @@ function Write-BytesResponse($Context, [int]$Status, [byte[]]$Bytes, [string]$Co
 }
 
 
+function Copy-ResponseRange($Source, $Target, [long]$Remaining) {
+    $buffer = New-Object byte[] 65536
+    while ($Remaining -gt 0) {
+        $read = $Source.Read($buffer,0,[int][Math]::Min(65536L,$Remaining))
+        if (!$read) { throw 'Unexpected end of file' }
+        $Target.Write($buffer,0,$read)
+        $Remaining -= $read
+    }
+}
+
 function Write-FileResponse($Context, [int]$Status, [string]$FullPath, [string]$ContentType, [bool]$AllowCors = $false, [string]$CacheControl = 'no-store') {
     Touch-ResponseActivity
     if ([string]::IsNullOrWhiteSpace($CacheControl)) { $CacheControl = 'no-store' }
@@ -10484,16 +10408,44 @@ function Write-FileResponse($Context, [int]$Status, [string]$FullPath, [string]$
     $fileInfo = [IO.FileInfo]::new((ConvertTo-Win32ExtendedPath $FullPath))
     if (-not $fileInfo.Exists) { throw '配信するファイルが見つかりません。' }
     $source = [IO.File]::Open($fileInfo.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $length = $total = $source.Length
+    $rangeHeader = "Accept-Ranges: bytes`r`n"
+    $contentRange = ''
+    $range = ''
+    if ($Context.Request.Headers) { $range = [string]$Context.Request.Headers['Range'] }
+    if ($Status -eq 200 -and $range) {
+        $Status = 416
+        $length = 0L
+        $contentRange = "bytes */$total"
+        if ($range.Trim() -match '^bytes=(\d*)-(\d*)$' -and ($Matches[1] -or $Matches[2])) {
+            [long]$start = 0
+            [long]$end = $total - 1
+            $valid = (!$Matches[1] -or [long]::TryParse($Matches[1],[ref]$start)) -and
+                (!$Matches[2] -or [long]::TryParse($Matches[2],[ref]$end))
+            if (!$Matches[1]) {
+                $start = [Math]::Max(0L,$total-$end)
+                $end = $total - 1
+            }
+            $end = [Math]::Min($total-1,$end)
+            if ($valid -and $start -le $end) {
+                $Status = 206
+                $source.Position = $start
+                $length = $end-$start+1
+                $contentRange = "bytes $start-$end/$total"
+            }
+        }
+        $rangeHeader += "Content-Range: $contentRange`r`n"
+    }
     if (Test-TcpContext $Context) {
         try {
             $statusText = Get-HttpStatusText $Status
             $corsHeader = ''
             if ($AllowCors) { $corsHeader = "Access-Control-Allow-Origin: *`r`n" }
-            $header = "HTTP/1.1 $Status $statusText`r`nContent-Type: $ContentType`r`nContent-Length: $($fileInfo.Length)`r`nCache-Control: $CacheControl`r`n${corsHeader}Connection: close`r`n`r`n"
+            $header = "HTTP/1.1 $Status $statusText`r`nContent-Type: $ContentType`r`nContent-Length: $length`r`nCache-Control: $CacheControl`r`n${rangeHeader}${corsHeader}Connection: close`r`n`r`n"
             $headerBytes = [Text.Encoding]::ASCII.GetBytes($header)
             $target = $Context.TcpStream
             $target.Write($headerBytes, 0, $headerBytes.Length)
-            $source.CopyTo($target, 65536)
+            Copy-ResponseRange $source $target $length
             $target.Flush()
         } finally {
             $source.Dispose()
@@ -10507,8 +10459,10 @@ function Write-FileResponse($Context, [int]$Status, [string]$FullPath, [string]$
         $Context.Response.ContentType = $ContentType
         $Context.Response.Headers['Cache-Control'] = $CacheControl
         if ($AllowCors) { $Context.Response.Headers['Access-Control-Allow-Origin'] = '*' }
-        $Context.Response.ContentLength64 = $fileInfo.Length
-        $source.CopyTo($Context.Response.OutputStream, 65536)
+        $Context.Response.Headers['Accept-Ranges'] = 'bytes'
+        if ($contentRange) { $Context.Response.Headers['Content-Range'] = $contentRange }
+        $Context.Response.ContentLength64 = $length
+        Copy-ResponseRange $source $Context.Response.OutputStream $length
     } finally {
         $source.Dispose()
         $Context.Response.OutputStream.Close()
@@ -10689,7 +10643,7 @@ function Serve-ContentPdfFromBody($Context, [string]$Language, $Body) {
 
 function Serve-FinalPdfByVolume($Context,[string]$Language,[string]$Volume,[string]$Category) {
     if ((Get-VolumeList $Language | Where-Object { $_ -ne 'none' }) -notcontains $Volume) { throw [System.ArgumentException]::new('volumeには本体または補足を指定してください。') }
-    $cat=Require-WorkbookCategory $Category;$volume=([string]$Volume).Trim();if(@(Get-VolumeList $Language|Where-Object{$_ -ne 'none'}) -notcontains $volume){throw [ArgumentException]::new('不正な成果物です。')};$structure=Get-Structure $Language;$v=Get-DataProperty $structure.volumes (Get-VolumeStateKey $volume $cat) $null;if($null -eq $v -or -not [string]$v.outputPdf){throw '提出用PDFはまだ作成されていません。'};$paths=Get-Paths;$full=[IO.Path]::GetFullPath([string]$v.outputPdf);$root=[IO.Path]::GetFullPath([string]$paths.outputDir);if(-not $root.EndsWith([IO.Path]::DirectorySeparatorChar)){$root+=[IO.Path]::DirectorySeparatorChar};if(-not $full.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){throw '出力フォルダ外のPDFは表示できません。'};if(-not(Test-Path -LiteralPath $full)){throw '提出用PDFファイルが見つかりません。'};Write-BytesResponse $Context 200 ([IO.File]::ReadAllBytes($full)) 'application/pdf'
+    $cat=Require-WorkbookCategory $Category;$volume=([string]$Volume).Trim();if(@(Get-VolumeList $Language|Where-Object{$_ -ne 'none'}) -notcontains $volume){throw [ArgumentException]::new('不正な成果物です。')};$structure=Get-Structure $Language;$v=Get-DataProperty $structure.volumes (Get-VolumeStateKey $volume $cat) $null;if($null -eq $v -or -not [string]$v.outputPdf){throw '提出用PDFはまだ作成されていません。'};$paths=Get-Paths;$full=[IO.Path]::GetFullPath([string]$v.outputPdf);$root=[IO.Path]::GetFullPath([string]$paths.outputDir);if(-not $root.EndsWith([IO.Path]::DirectorySeparatorChar)){$root+=[IO.Path]::DirectorySeparatorChar};if(-not $full.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){throw '出力フォルダ外のPDFは表示できません。'};if(-not(Test-Path -LiteralPath $full)){throw '提出用PDFファイルが見つかりません。'};Write-FileResponse $Context 200 $full 'application/pdf'
 }
 
 function Serve-FinalPdf($Context,[string]$Language) {
@@ -11113,6 +11067,9 @@ function Handle-Api($Context) {
         }
         if ($method -eq 'GET' -and $path -eq '/api/v2/state') {
             Write-JsonResponse $Context 200 (Get-V2StatePayload $language $true); return
+        }
+        if ($method -eq 'GET' -and $path -eq '/api/diagnostics') {
+            Write-JsonResponse $Context 200 ([ordered]@{ok=$true;runtime=(Get-PdfRuntimeDiagnostics)}); return
         }
         if ($method -eq 'POST' -and $path -eq '/api/diagnostics/run') {
             Write-JsonResponse $Context 200 ([ordered]@{ ok=$true; diagnostics=(Get-SystemDiagnostics $language) }); return
@@ -11787,7 +11744,11 @@ function Handle-Api($Context) {
         }
         Write-JsonResponse $Context 404 ([ordered]@{ ok = $false; error = 'unknown api route' })
     } catch [System.ArgumentException] {
-        Write-JsonResponse $Context 400 ([ordered]@{ ok = $false; error = $_.Exception.Message })
+        $detail = $_.Exception.Message
+        if ($detail -match '\[(ENCRYPTED_PDF|UNSUPPORTED_PDF|CORRUPT_PDF|IO_ERROR)\]') {
+            $message = ($detail -split ' \[')[0]
+            Write-JsonResponse $Context 400 ([ordered]@{ok=$false;code=$Matches[1];error=$message;message=$message;detail=$detail})
+        } else { Write-JsonResponse $Context 400 ([ordered]@{ ok = $false; error = $detail }) }
     } catch {
         # 楽観ロックの衝突は、利用者側で解決できる状態ずれ。サーバー障害と区別する。
         if (Test-StructureConflictError $_.Exception) {
@@ -11812,6 +11773,8 @@ function Test-TcpContext($Context) {
 function Get-HttpStatusText([int]$Status) {
     switch ($Status) {
         200 { return 'OK' }
+        206 { return 'Partial Content' }
+        416 { return 'Range Not Satisfiable' }
         204 { return 'No Content' }
         400 { return 'Bad Request' }
         403 { return 'Forbidden' }
@@ -12216,10 +12179,10 @@ function Get-SnapshotManifest([string]$Language, [string]$WorkbookId, [string]$S
     $cacheKey = ($Language + '|' + $safeWorkbookId + '|' + $safeSnapshotId).ToLowerInvariant()
     $path = Join-Path (Get-SnapshotDir $Language $safeWorkbookId $safeSnapshotId) 'manifest.json'
     if ($Script:SnapshotManifestCache.ContainsKey($cacheKey)) {
-        if (Test-Path -LiteralPath $path -PathType Leaf) { return $Script:SnapshotManifestCache[$cacheKey] }
+        if (Test-FileExistsCompat $path) { return $Script:SnapshotManifestCache[$cacheKey] }
         [void]$Script:SnapshotManifestCache.Remove($cacheKey)
     }
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    if (-not (Test-FileExistsCompat $path)) { return $null }
     try {
         $manifest = Read-JsonFile $path $null
         if ($null -ne $manifest) { $Script:SnapshotManifestCache[$cacheKey] = $manifest }
@@ -12440,23 +12403,23 @@ function New-SnapshotPin([string]$Language, [string]$WorkbookId, [string]$Snapsh
         $safePinName = Assert-SafeStorageSegment $PinName 'pinName'
         if ($null -eq (Get-SnapshotManifest $Language $WorkbookId $SnapshotId)) { return $false }
         $dir = Get-SnapshotPinDir $Language $WorkbookId $SnapshotId
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        Write-JsonFile (Join-Path $dir ("{0}.json" -f $safePinName)) $Data
-        return $true
+        $pinPath = Join-Path $dir ("{0}.json" -f $safePinName)
+        Write-JsonFile $pinPath $Data
+        return (Test-FileExistsCompat $pinPath)
     } catch { return $false }
 }
 
 function Remove-SnapshotPin([string]$Language, [string]$WorkbookId, [string]$SnapshotId, [string]$PinName) {
     try {
         $path = Join-Path (Get-SnapshotPinDir $Language $WorkbookId $SnapshotId) ("{0}.json" -f $PinName)
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        [IO.File]::Delete((ConvertTo-Win32ExtendedPath $path))
     } catch { }
 }
 
 function Get-SnapshotPins([string]$Language, [string]$WorkbookId, [string]$SnapshotId) {
     $dir = Get-SnapshotPinDir $Language $WorkbookId $SnapshotId
-    if (-not (Test-Path -LiteralPath $dir)) { return @() }
-    return @(Get-ChildItem -LiteralPath $dir -File -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.BaseName })
+    if (-not (Test-DirectoryExistsCompat $dir)) { return @() }
+    return @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetFiles('*.json') | ForEach-Object { [string]$_.BaseName })
 }
 
 function Set-ManualSnapshotPin([string]$Language, [string]$WorkbookId, [string]$SnapshotId, [bool]$Pinned) {
@@ -12498,7 +12461,6 @@ function New-SnapshotLease([string]$Language, [string]$WorkbookId, [string]$Snap
         $safeJobId = Assert-SafeStorageSegment $JobId 'jobId'
         if ($null -eq (Get-SnapshotManifest $Language $WorkbookId $SnapshotId)) { return '' }
         $dir = Get-SnapshotLeaseDir $Language $WorkbookId $SnapshotId
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $name = ('{0}_{1}.json' -f $safePurpose, $safeJobId)
         Write-JsonFile (Join-Path $dir $name) ([ordered]@{
             jobId = $JobId; purpose = $Purpose; versionId = $VersionId
@@ -12514,7 +12476,7 @@ function Remove-SnapshotLease([string]$Language, [string]$WorkbookId, [string]$S
     try {
         if ([string]::IsNullOrWhiteSpace($LeaseName)) { return }
         $path = Join-Path (Get-SnapshotLeaseDir $Language $WorkbookId $SnapshotId) $LeaseName
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        [IO.File]::Delete((ConvertTo-Win32ExtendedPath $path))
     } catch { }
 }
 
@@ -12529,9 +12491,9 @@ function Test-LeaseActive($LeaseFile) {
 
 function Get-ActiveLeaseCount([string]$Language, [string]$WorkbookId, [string]$SnapshotId) {
     $dir = Get-SnapshotLeaseDir $Language $WorkbookId $SnapshotId
-    if (-not (Test-Path -LiteralPath $dir)) { return 0 }
+    if (-not (Test-DirectoryExistsCompat $dir)) { return 0 }
     $n = 0
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
+    foreach ($f in @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetFiles('*.json'))) {
         if (Test-LeaseActive $f) { $n++ } else { try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } catch { } }
     }
     return $n
@@ -12886,9 +12848,9 @@ function Get-ProtectedSnapshotIds([string]$Language, [string]$WorkbookId) {
 function Get-FinalPdfPinAgeDays([string]$Language, [string]$WorkbookId, [string]$SnapshotId) {
     # 正式PDFで使われた版のうち、最も新しい出力からの経過日数を返す。pin が無ければ -1。
     $dir = Get-SnapshotPinDir $Language $WorkbookId $SnapshotId
-    if (-not (Test-Path -LiteralPath $dir)) { return -1 }
+    if (-not (Test-DirectoryExistsCompat $dir)) { return -1 }
     $newest = $null
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter 'final-pdf_*.json' -ErrorAction SilentlyContinue)) {
+    foreach ($f in @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetFiles('final-pdf_*.json'))) {
         if ($null -eq $newest -or $f.LastWriteTimeUtc -gt $newest) { $newest = $f.LastWriteTimeUtc }
     }
     if ($null -eq $newest) { return -1 }
@@ -13014,12 +12976,11 @@ function New-ContentPdfPin([string]$Workspace, [string]$WorkbookId, [string]$Ver
     try {
         $safePinName = Assert-SafeStorageSegment $PinName 'pinName'
         $versionDir = Get-ContentPdfVersionDir $Workspace $WorkbookId $VersionId
-        if (-not (Test-Path -LiteralPath $versionDir -PathType Container)) { return $false }
+        if (-not (Test-DirectoryExistsCompat $versionDir)) { return $false }
         $dir = Join-Path $versionDir 'pins'
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $pinPath = Join-Path $dir ("{0}.json" -f $safePinName)
         Write-JsonFile $pinPath $Data
-        return (Test-Path -LiteralPath $pinPath)
+        return (Test-FileExistsCompat $pinPath)
     } catch { return $false }
 }
 
@@ -13027,7 +12988,7 @@ function Remove-ContentPdfPin([string]$Workspace, [string]$WorkbookId, [string]$
     try {
         if ([string]::IsNullOrWhiteSpace($VersionId) -or [string]::IsNullOrWhiteSpace($PinName)) { return }
         $path = Join-Path (Join-Path (Get-ContentPdfVersionDir $Workspace $WorkbookId $VersionId) 'pins') ("{0}.json" -f $PinName)
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        [IO.File]::Delete((ConvertTo-Win32ExtendedPath $path))
     } catch { }
 }
 
@@ -13037,9 +12998,8 @@ function New-ContentPdfLease([string]$Workspace, [string]$WorkbookId, [string]$V
         $safePurpose = Assert-SafeStorageSegment $Purpose 'purpose'
         $safeJobId = Assert-SafeStorageSegment $JobId 'jobId'
         $versionDir = Get-ContentPdfVersionDir $Workspace $WorkbookId $VersionId
-        if (-not (Test-Path -LiteralPath $versionDir -PathType Container)) { return '' }
+        if (-not (Test-DirectoryExistsCompat $versionDir)) { return '' }
         $dir = Join-Path $versionDir 'leases'
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $name = ('{0}_{1}.json' -f $safePurpose, $safeJobId)
         $path = Join-Path $dir $name
         Write-JsonFile $path ([ordered]@{
@@ -13048,7 +13008,7 @@ function New-ContentPdfLease([string]$Workspace, [string]$WorkbookId, [string]$V
             expiresAt = ([DateTime]::UtcNow.AddMinutes($MinutesValid).ToString('o'))
             pcName = $env:COMPUTERNAME
         })
-        if (-not (Test-Path -LiteralPath $path)) { return '' }
+        if (-not (Test-FileExistsCompat $path)) { return '' }
         return $name
     } catch { return '' }
 }
@@ -13057,12 +13017,12 @@ function Remove-ContentPdfLease([string]$Workspace, [string]$WorkbookId, [string
     try {
         if ([string]::IsNullOrWhiteSpace($LeaseName)) { return }
         $path = Join-Path (Join-Path (Get-ContentPdfVersionDir $Workspace $WorkbookId $VersionId) 'leases') $LeaseName
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        [IO.File]::Delete((ConvertTo-Win32ExtendedPath $path))
     } catch { }
 }
 
 function Refresh-LeaseFile([string]$Path, [int]$MinutesValid = 120) {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-FileExistsCompat $Path)) { return $false }
     try {
         $lease = Read-JsonFile $Path $null
         if ($null -eq $lease) { return $false }
@@ -13546,7 +13506,7 @@ function Stop-AutoSchedulerProcess {
 # V5 Stage 4 — Phase 2B: 画像ハッシュと比較
 # =====================================================================
 
-$Script:VisualHashProfileVersion = 3
+$Script:VisualHashProfileVersion = 4
 $Script:VisualHashPageDistanceLimit = 0.075
 $Script:VisualHashAverageDistanceLimit = 0.040
 $Script:VisualHashDpi = 120
@@ -13557,18 +13517,20 @@ function Get-RenderRecordDir([string]$Language, [string]$WorkbookId, [string]$Sn
 
 function Get-RenderRasterSheetDir([string]$Language, [string]$WorkbookId, [string]$SnapshotId, [string]$VersionId, [string]$SheetName) {
     $recordDir = Get-RenderRecordDir $Language $WorkbookId $SnapshotId $VersionId
-    return (Join-Path $recordDir (Join-Path 'raster-v1' (Get-DiffSheetKey $SheetName)))
+    $profile = Get-VisualHashProfile
+    # Keep the directory short even below a deeply nested snapshot (MAX_PATH).
+    $key = Get-Sha256Text ($profile.rasterKey + '/' + $SheetName)
+    return (Join-Path $recordDir ('r-' + $key.Substring(7,16)))
 }
 
-function Get-VisualHashProfile {
-    $pdfBoxVersion = ''
-    try {
-        $vf = Join-Path $Script:AppRoot 'lib\pdfbox\PDFBOX_VERSION.txt'
-        if (Test-Path -LiteralPath $vf) { $pdfBoxVersion = ((Get-Content -LiteralPath $vf -Raw) -replace '\s+', ' ').Trim() }
-    } catch { }
+function Get-VisualHashProfile([string]$Renderer = '') {
+    Import-RbEngine WinPdfEngine
+    $Renderer = 'winrt-pdf'
     return [ordered]@{
         profileVersion = $Script:VisualHashProfileVersion
-        pdfBoxVersion = $pdfBoxVersion
+        renderer = $Renderer
+        effectiveScale = $(if ($Renderer -eq 'winrt-pdf') { [WinPdfEngine]::Scale() } else { 100 })
+        rasterKey = Get-PdfRasterKey $Renderer $Script:VisualHashDpi
         dpi = $Script:VisualHashDpi
         colorMode = 'RGB'
     }
@@ -13593,11 +13555,8 @@ function Get-HexHammingRatio([string]$Left, [string]$Right) {
 
 function Test-SheetVisualEquivalent($Before, $After) {
     if ($null -eq $Before -or $null -eq $After) { return $false }
+    if ($Before.visualHashProfile.rasterKey -ne $After.visualHashProfile.rasterKey) { return $false }
     if ((Get-IntDataProperty $Before 'pageCount' -1) -ne (Get-IntDataProperty $After 'pageCount' -2)) { return $false }
-    $beforeText = Normalize-FileHash ([string](Get-DataProperty $Before 'textHash' ''))
-    $afterText = Normalize-FileHash ([string](Get-DataProperty $After 'textHash' ''))
-    $hasComparableText = -not [string]::IsNullOrWhiteSpace($beforeText) -and -not [string]::IsNullOrWhiteSpace($afterText)
-    if ($hasComparableText -and $beforeText -ne $afterText) { return $false }
 
     $beforePages = @(Get-Array (Get-DataProperty $Before 'pagePerceptualHashes' @()))
     $afterPages = @(Get-Array (Get-DataProperty $After 'pagePerceptualHashes' @()))
@@ -13613,11 +13572,10 @@ function Test-SheetVisualEquivalent($Before, $After) {
         }
         return $true
     }
-    # Legacy records without normalized page hashes retain the perceptual fallback.
     if ($beforePages.Count -eq 0 -or $beforePages.Count -ne $afterPages.Count) { return $false }
     $total = 0.0
-    $pageLimit = $(if ($hasComparableText) { $Script:VisualHashPageDistanceLimit } else { 0.035 })
-    $averageLimit = $(if ($hasComparableText) { $Script:VisualHashAverageDistanceLimit } else { 0.020 })
+    $pageLimit = 0.035
+    $averageLimit = 0.020
     for ($i = 0; $i -lt $beforePages.Count; $i++) {
         $distance = Get-HexHammingRatio ([string]$beforePages[$i]) ([string]$afterPages[$i])
         if ($distance -gt $pageLimit) { return $false }
@@ -13626,60 +13584,32 @@ function Test-SheetVisualEquivalent($Before, $After) {
     return (($total / [Math]::Max(1, $beforePages.Count)) -le $averageLimit)
 }
 
-function Test-PdfPageAnalyzerAvailable {
-    if ($null -ne $Script:PdfPageAnalyzerAvailable) { return [bool]$Script:PdfPageAnalyzerAvailable }
-    $Script:PdfPageAnalyzerAvailable = $false
-    try {
-        $jar = Join-Path $Script:AppRoot 'lib\pdfbox\ReportPdfComposer.jar'
-        if (-not (Test-Path -LiteralPath $jar)) { return $false }
-        Add-Type -AssemblyName 'System.IO.Compression.FileSystem' -ErrorAction SilentlyContinue
-        $zip = [IO.Compression.ZipFile]::OpenRead($jar)
-        try { $Script:PdfPageAnalyzerAvailable = @($zip.Entries | Where-Object { $_.FullName -eq 'PdfPageAnalyzer.class' }).Count -gt 0 }
-        finally { $zip.Dispose() }
-    } catch { $Script:PdfPageAnalyzerAvailable = $false }
-    return [bool]$Script:PdfPageAnalyzerAvailable
-}
-
 function Invoke-PdfPageAnalyzer([hashtable[]]$Sheets) {
-    # ブックごとに Java を1回だけ起動して全シートを解析する。
-    if ($null -eq $Sheets -or $Sheets.Count -eq 0) { return $null }
-    $tool = $null
-    try { $tool = Get-PdfBatchToolInfo } catch { }
-    $javaExe = ''
-    $cp = ''
+    if (!$Sheets) { return $null }
+    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('rb-native-' + (New-RbId))
+    [void][IO.Directory]::CreateDirectory($tmpDir)
     try {
-        $javaExe = Resolve-JavaExe
-        $cp = (Join-Path $Script:AppRoot 'lib\pdfbox\ReportPdfComposer.jar') + ';' + (Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar')
-    } catch { return $null }
-    # V5-P0: JAR に PdfPageAnalyzer.class が入っていない配布物では、解析だけを黙って諦める。
-    # (build.ps1 を実行して JAR を再生成すると有効になる)
-    if (-not (Test-PdfPageAnalyzerAvailable)) { return [ordered]@{ ok = $false; message = 'PdfPageAnalyzer が JAR に含まれていません。app\lib\pdfbox\build.ps1 を実行してください。' } }
-    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('rb-analyze-' + (New-RbId))
-    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-    try {
-        $req = Join-Path $tmpDir 'request.json'
+        if (!(Test-WinPdfEngine)) { throw 'Windows PDF 描画機能を利用できません。' }
+        $req = Join-Path $tmpDir 'input.json'
         $res = Join-Path $tmpDir 'result.json'
-        Write-JsonFile $req ([ordered]@{ sheets = @($Sheets | ForEach-Object {
-            [ordered]@{
-                sheetName = [string]$_.sheetName
-                pdf = [string]$_.pdf
-                rasterDirectory = [string](Get-DataProperty $_ 'rasterDirectory' '')
-            }
-        }) })
-        $run = Invoke-NativeCapture $javaExe @('-Djava.awt.headless=true', '-cp', $cp, 'PdfPageAnalyzer', '--input', $req, '--output', $res, '--dpi', [string]$Script:VisualHashDpi) $Script:PdfAnalyzeTimeoutSeconds
-        if ($run.timedOut) {
-            # 解析はPDF作成のクリティカルパス外。失敗として返すが、記録には理由を残す。
-            return [ordered]@{ ok = $false; message = ('見た目の解析が{0}分以内に終わりませんでした。' -f [int]($Script:PdfAnalyzeTimeoutSeconds / 60)) }
+        Write-JsonFile $req @{sheets=@($Sheets)}
+        [WinPdfEngine]::AnalyzeSheets($req,$res,$Script:VisualHashDpi,4)
+        $rows = @((Read-JsonFile $res $null).sheets)
+        $renderer = 'winrt-pdf'
+        foreach ($row in $rows) {
+            if ($row.status -ne 'ok') { throw "WindowsでPDFを描画できません。$($row.message)" }
         }
-        if ([int]$run.exitCode -ne 0 -or -not (Test-Path -LiteralPath $res)) {
-            return [ordered]@{ ok = $false; message = ("exit=" + [string]$run.exitCode + "`n" + [string]$run.text) }
+        foreach ($row in $rows) {
+            Set-NoteProperty $row 'visualHashProfile' (Get-VisualHashProfile $row.renderer)
+            Set-NoteProperty $row 'renderEnvironmentFingerprint' (Get-RenderEnvironmentFingerprint $Script:CurrentRenderEnvInfo $row.renderer)
         }
-        $parsed = Read-JsonFile $res $null
-        return [ordered]@{ ok = $true; result = $parsed }
-    } catch {
-        return [ordered]@{ ok = $false; message = $_.Exception.Message }
-    } finally {
-        if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+        return [ordered]@{ok=$true; result=[ordered]@{
+            schemaVersion=1; analyzerVersion=3; dpi=$Script:VisualHashDpi; colorMode='RGB'
+            renderer=$renderer; effectiveScale=(Get-VisualHashProfile $renderer).effectiveScale
+            sheets=$rows
+        }}
+    } catch { return [ordered]@{ok=$false;message=$_.Exception.Message} } finally {
+        [IO.Directory]::Delete($tmpDir,$true)
     }
 }
 
@@ -13702,9 +13632,12 @@ function Write-RenderRecord([string]$Language, [string]$WorkbookId, [string]$Sna
     # V5-IV-3: レンダリング結果は renders\<versionId>\ に世代ごとに置き、書いたら変更しない。
     if ([string]::IsNullOrWhiteSpace($SnapshotId) -or [string]::IsNullOrWhiteSpace($VersionId)) { return }
     $renderEnv = Get-RenderEnvironmentFor $WorkbookId $VersionId
+    $actual = [string](Get-DataProperty $Analysis 'renderer' '')
+    $profile = Get-VisualHashProfile $actual
+    $fingerprint = Get-RenderEnvironmentFingerprint $renderEnv.info $profile.renderer
     try {
         $dir = Get-RenderRecordDir $Language $WorkbookId $SnapshotId $VersionId
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [void][IO.Directory]::CreateDirectory((ConvertTo-Win32ExtendedPath $dir))
         $manifestPath = Join-Path $dir 'render-manifest.json'
         if (-not (Test-FileExistsCompat $manifestPath)) {
             Write-JsonFile $manifestPath ([ordered]@{
@@ -13719,11 +13652,11 @@ function Write-RenderRecord([string]$Language, [string]$WorkbookId, [string]$Sna
                 versionId = $VersionId
                 createdAt = New-NowIso
                 status = 'complete'
-                renderEnvironmentFingerprint = [string]$renderEnv.fingerprint
+                renderEnvironmentFingerprint = $fingerprint
                 renderEnvironment = $renderEnv.info
                 excelPrintProfileVersion = $Script:ExcelPrintProfileVersion
                 sheetSelectionMode = Normalize-ExcelSheetSelection $SheetSelectionMode
-                visualHashProfile = (Get-VisualHashProfile)
+                visualHashProfile = $profile
             })
         }
         $hashPath = Join-Path $dir 'visual-hashes.json'
@@ -13732,11 +13665,9 @@ function Write-RenderRecord([string]$Language, [string]$WorkbookId, [string]$Sna
                 schemaVersion = 1
                 snapshotId = $SnapshotId
                 versionId = $VersionId
-                renderEnvironmentFingerprint = [string]$renderEnv.fingerprint
-                visualHashProfile = (Get-VisualHashProfile)
+                renderEnvironmentFingerprint = $fingerprint
+                visualHashProfile = $profile
                 analyzerVersion = [int](Get-DataProperty $Analysis 'analyzerVersion' 1)
-                javaVersion = [string](Get-DataProperty $Analysis 'javaVersion' '')
-                javaVendor = [string](Get-DataProperty $Analysis 'javaVendor' '')
                 sheets = @(Get-Array (Get-DataProperty $Analysis 'sheets' @()))
             })
         }
@@ -13754,7 +13685,7 @@ function Get-SnapshotRenderSheetSelection([string]$Language, [string]$WorkbookId
     try {
         if (-not [string]::IsNullOrWhiteSpace($VersionId)) {
             $exactManifest = Join-Path (Get-RenderRecordDir $Language $WorkbookId $SnapshotId $VersionId) 'render-manifest.json'
-            if (-not (Test-Path -LiteralPath $exactManifest -PathType Leaf)) { return 'all-visible' }
+            if (-not (Test-FileExistsCompat $exactManifest)) { return 'all-visible' }
             $exact = Read-JsonFile $exactManifest $null
             if ($null -eq $exact) { return 'all-visible' }
             $exactSelection = [string](Get-DataProperty $exact 'sheetSelectionMode' '')
@@ -13776,6 +13707,16 @@ function Get-SnapshotRenderSheetSelection([string]$Language, [string]$WorkbookId
 }
 
 function Get-VisualHashes([string]$Language, [string]$WorkbookId, [string]$SnapshotId, [string]$VersionId) {
+    $stored = Get-StoredVisualHashes $Language $WorkbookId $SnapshotId $VersionId
+    if (!$stored) { return $null }
+    $target = Get-VisualHashProfile
+    $old = $stored.visualHashProfile
+    if ($old.rasterKey -eq $target.rasterKey -and $old.effectiveScale -eq $target.effectiveScale -and
+        $old.renderer -eq $target.renderer -and $old.profileVersion -eq $target.profileVersion) { return $stored }
+    return $null
+}
+
+function Get-StoredVisualHashes([string]$Language, [string]$WorkbookId, [string]$SnapshotId, [string]$VersionId) {
     $safeWorkbookId = Assert-SafeStorageSegment $WorkbookId 'workbookId'
     $safeSnapshotId = Assert-SafeStorageSegment $SnapshotId 'snapshotId'
     $safeVersionId = Assert-SafeStorageSegment $VersionId 'versionId'
@@ -13795,8 +13736,8 @@ function Get-VisualHashes([string]$Language, [string]$WorkbookId, [string]$Snaps
 
 function Get-RenderVersionIds([string]$Language, [string]$WorkbookId, [string]$SnapshotId) {
     $dir = Join-Path (Get-SnapshotDir $Language $WorkbookId $SnapshotId) 'renders'
-    if (-not (Test-Path -LiteralPath $dir)) { return @() }
-    return @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { [string]$_.Name })
+    if (-not (Test-DirectoryExistsCompat $dir)) { return @() }
+    return @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetDirectories() | Sort-Object Name | ForEach-Object { [string]$_.Name })
 }
 
 # ---- baseline ポインタ (V5-§6.6) -----------------------------------
@@ -13806,7 +13747,7 @@ function Get-ComparisonBaselinePointerPath([string]$Language, [string]$WorkbookI
 }
 function Get-ComparisonBaselinePointer([string]$Language, [string]$WorkbookId) {
     $p = Get-ComparisonBaselinePointerPath $Language $WorkbookId
-    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    if (-not (Test-FileExistsCompat $p)) { return $null }
     try { return (Read-JsonFile $p $null) } catch { return $null }
 }
 function Set-ComparisonBaseline([string]$Language, [string]$WorkbookId, [string]$SnapshotId, [string]$VersionId, [string]$EnvFingerprint) {
@@ -13855,7 +13796,7 @@ function Get-LatestComparisonAssetPointerPath([string]$Language, [string]$Workbo
 
 function Get-LatestComparisonAssetPointer([string]$Language, [string]$WorkbookId) {
     $path = Get-LatestComparisonAssetPointerPath $Language $WorkbookId
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    if (-not (Test-FileExistsCompat $path)) { return $null }
     try { return (Read-JsonFile $path $null) } catch { return $null }
 }
 
@@ -14012,18 +13953,26 @@ function Render-SnapshotForComparison([string]$Language, [string]$WorkbookId, [s
                     if ([int]$ws.Visible -ne -1) { continue }
                     if ($comparisonSheetSelection -eq 'numeric-only' -and -not (Test-StrictNumericSheetName $sheetName)) { continue }
                     $outPdf = Join-Path $contentDir ("{0}.pdf" -f (Get-WorksheetStorageStem $sheetName))
-                    [void](Export-WorksheetToPdfSafe $excel $book $ws $outPdf $sheetName $comparisonPackagePrepared)
-                    if (Test-Path -LiteralPath $outPdf) {
-                        $sheets += @{
-                            sheetName = $sheetName
-                            pdf = $outPdf
-                            rasterDirectory = (Get-RenderRasterSheetDir $Language $WorkbookId $SnapshotId $versionId $sheetName)
-                        }
+                    $sheets += @{
+                        sheetName = $sheetName
+                        outPdf = $outPdf
+                        pdf = $outPdf
+                        rasterDirectory = (Get-RenderRasterSheetDir $Language $WorkbookId $SnapshotId $versionId $sheetName)
                     }
                 } catch {
                 } finally { Invoke-ComRelease $ws }
             }
             if ($sheets.Count -eq 0) { return [ordered]@{ ok = $false; reason = 'no-sheets' } }
+            $batch = Export-WorkbookSheetsToPdfBatch $excel $book $sheets $tmpDir
+            if (!$batch.ok) {
+                foreach ($entry in $sheets) {
+                    $ws = $null
+                    try {
+                        $ws = $book.Worksheets.Item($entry.sheetName)
+                        [void](Export-WorksheetToPdfSafe $excel $book $ws $entry.pdf $entry.sheetName $comparisonPackagePrepared)
+                    } finally { Invoke-ComRelease $ws }
+                }
+            }
             $analysis = Invoke-PdfPageAnalyzer $sheets
             if ($null -eq $analysis -or -not [bool]$analysis.ok) { return [ordered]@{ ok = $false; reason = 'analyze-failed' } }
             Write-RenderRecord $Language $WorkbookId $SnapshotId $versionId 'comparison' $true ([pscustomobject]$analysis.result) $comparisonSheetSelection
@@ -14056,6 +14005,7 @@ function Get-ComparisonSourceType([string]$Language, [string]$WorkbookId) {
 
 function Test-ComparisonSheetEquivalent($Before, $After) {
     if ($null -eq $Before -or $null -eq $After) { return $false }
+    if ($Before.visualHashProfile.rasterKey -ne $After.visualHashProfile.rasterKey) { return $false }
     if ([string](Get-DataProperty $Before 'status' '') -ne 'ok' -or [string](Get-DataProperty $After 'status' '') -ne 'ok') { return $false }
     $beforeHash = Normalize-FileHash ([string](Get-DataProperty $Before 'sheetVisualHash' ''))
     $afterHash = Normalize-FileHash ([string](Get-DataProperty $After 'sheetVisualHash' ''))
@@ -14242,6 +14192,7 @@ function Compare-SnapshotVisual([string]$Language, [string]$WorkbookId, [string]
         (Get-IntDataProperty $baseProfile 'profileVersion' 0) -ne (Get-IntDataProperty $curProfile 'profileVersion' 0)))
     $assetsMissing = ($null -eq $baseAvailability -or -not [bool]$baseAvailability.ready)
     $method = 'stored-hash'
+    if ($base.reanalyzed) { $method = 're-analyzed'; $environmentChanged = $false }
     if ($null -eq $base -or $environmentChanged -or $assetsMissing) {
         # 環境差・ハッシュ欠落・同一世代PDF欠落のいずれでも、保存済みExcelから一組を再生成する。
         $re = Render-SnapshotForComparison $Language $WorkbookId $baseSnap $baseVer
@@ -14267,7 +14218,6 @@ function Compare-SnapshotVisual([string]$Language, [string]$WorkbookId, [string]
     $result.method = $method
     Set-ComparisonUnitMappingResult $result $mappings
     $dir = Join-Path (Get-RenderRecordDir $Language $WorkbookId $CurrentSnapshotId $CurrentVersionId) 'comparisons'
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $comparisonKey = (Get-Sha256Text ("{0}|{1}|{2}|{3}|automatic" -f $baseSnap, $baseVer, $CurrentSnapshotId, $CurrentVersionId)).Substring(7, 16)
     $comparisonPath = Join-Path $dir ("cmp-{0}.json" -f $comparisonKey)
     Write-JsonFile $comparisonPath $result
@@ -14316,7 +14266,7 @@ function Invoke-PostRenderAnalysis([string]$Language, [string]$WorkbookId, [stri
         $parsed = $null
         if ($null -ne $analysis -and [bool]$analysis.ok) { $parsed = [pscustomobject]$analysis.result }
         Write-RenderRecord $Language $WorkbookId $SnapshotId $VersionId 'normal' $true $parsed $SheetSelectionMode
-        if ($null -eq $parsed) { return $null }
+        if ($null -eq $parsed) { throw ('Windows PDF 解析失敗: ' + [string]$analysis.message) }
         $cmp = Compare-SnapshotVisual $Language $WorkbookId $SnapshotId $VersionId
         # complete/unavailableのどちらでも解析結果を版の記録へ残す。
         # 非同期解析の競合や環境差で比較できない場合に、理由を後から確認できる。
@@ -14367,7 +14317,7 @@ function Get-LatestComparison([string]$Language, [string]$WorkbookId, $Workbook 
         # 既存データも比較フォルダーを列挙せず、レンダリング時の確定ファイルを直接読む。
         $recordDir = Get-RenderRecordDir $Language $WorkbookId $snap $ver
         $analysisPath = Join-Path $recordDir 'comparison-analysis.json'
-        if (Test-Path -LiteralPath $analysisPath) {
+        if (Test-FileExistsCompat $analysisPath) {
             try {
                 $candidate = Read-JsonFile $analysisPath $null
                 $scope = [string](Get-DataProperty $candidate 'scope' '')
@@ -14382,8 +14332,8 @@ function Get-LatestComparison([string]$Language, [string]$WorkbookId, $Workbook 
             } catch { }
         }
         $dir = Join-Path $recordDir 'comparisons'
-        if (-not (Test-Path -LiteralPath $dir)) { return $null }
-        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+        if (-not (Test-DirectoryExistsCompat $dir)) { return $null }
+        foreach ($f in @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetFiles('*.json') | Sort-Object LastWriteTimeUtc -Descending)) {
             try {
                 $candidate = Read-JsonFile $f.FullName $null
                 if ($null -eq $candidate) { continue }
@@ -15614,8 +15564,7 @@ function Get-PackChangeSummary([string]$Language, [string]$PackId, [string]$Targ
 
 # ---- 変更点PDF（確認用。提出物ではない） ------------------------------------
 # 中身は表紙・変更一覧・ページごとの詳細（前回・今回のページの画像と番号つきの枠、文字の変化）。
-# サーバーが report.html を作り、Edge のヘッドレス印刷で report.pdf にする。日本語を PDFBox で書くには
-# フォントの埋め込みと jar の作り直しが要るため、このアプリの前提として入っている Edge を使う。
+# サーバーが report.html を作り、Edge のヘッドレス印刷で report.pdf にする。
 # 保存先は Get-PackChangeReportDir（exports\change-reports\<packId>\<targetId>\<from>__<to>）。
 # ローカルの出力フォルダーにはコピーしない（提出用PDFと取り違えないため）。
 # 2: ページごとの詳細を足した（作成済みの版 1 のPDFは作り直すまで作成済みにしない・同梱しない）。
@@ -16798,10 +16747,10 @@ function Start-PackChangeReportJob([string]$Language, [string]$PackId, [string]$
 
 # PNG の幅・高さ（IHDR）。読めなければ $null。詳細ページの枠を画像ごとの寸法に換算するのに使う。
 function Get-PngImageSize([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-FileExistsCompat $Path)) { return $null }
     $stream = $null
     try {
-        $stream = [IO.File]::OpenRead($Path)
+        $stream = [IO.File]::OpenRead((ConvertTo-Win32ExtendedPath $Path))
         $bytes = New-Object byte[] 24
         if ($stream.Read($bytes, 0, 24) -lt 24) { return $null }
         $signature = @(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
@@ -16911,27 +16860,30 @@ function Get-PackChangeReportImageFile([string]$Directory, [string]$ItemId, [str
 
 # 版の見た目の解析（PdfPageAnalyzer）が保存したページ画像（raster-v1\<シート>\page-NNNN.png）を、
 # 詳細ページの画像の元に使えるか。使えるのは、解析の記録（visual-hashes.json）が今の詳細ページと同じ
-# 描き方（profileVersion）・解像度・色・PDFBox で作られ、そのシートが解析できていて、ページ数がわかるときだけ（記録は解析を
+# 描き方（profileVersion）・解像度・色・WinRT で作られ、そのシートが解析できていて、ページ数がわかるときだけ（記録は解析を
 # 終えてから書かれるので、画像はそろっている）。使えなければ $null（バッチが変換PDFから画像化する）。
 # 画像の枚数がページ数と合わないフォルダーは、バッチ側（Get-CachedRasterPages）が使わない。
 function Get-PackChangeReportRasterCache([string]$Language, $Side) {
     if ($null -eq $Side) { return $null }
     try {
-        $hashes = Get-VisualHashes $Language ([string]$Side.workbookId) ([string]$Side.snapshotId) ([string]$Side.versionId)
+        $hashes = Get-StoredVisualHashes $Language ([string]$Side.workbookId) ([string]$Side.snapshotId) ([string]$Side.versionId)
         if ($null -eq $hashes) { return $null }
         $hashProfile = Get-DataProperty $hashes 'visualHashProfile' $null
-        $current = Get-VisualHashProfile
+        $storedSheet = @($hashes.sheets | Where-Object { $_.sheetName -eq $Side.sheetName })
+        if ($storedSheet.Count -and $storedSheet[0].visualHashProfile) { $hashProfile = $storedSheet[0].visualHashProfile }
+        $current = Get-VisualHashProfile $hashProfile.renderer
+        if ($hashProfile.rasterKey -ne $current.rasterKey) { return $null }
         if ($null -eq $hashProfile -or
             (Get-IntDataProperty $hashProfile 'dpi' 0) -ne [int]$Script:PackChangeReportImageDpi -or
             (Get-IntDataProperty $hashProfile 'profileVersion' 0) -ne [int]$current.profileVersion -or
             [string](Get-DataProperty $hashProfile 'colorMode' '') -ne 'RGB' -or
-            [string](Get-DataProperty $hashProfile 'pdfBoxVersion' '') -ne [string]$current.pdfBoxVersion) { return $null }
+            [string](Get-DataProperty $hashProfile 'renderer' '') -ne $current.renderer) { return $null }
         $sheet = @(Get-Array (Get-DataProperty $hashes 'sheets' @()) | Where-Object { [string](Get-DataProperty $_ 'sheetName' '') -eq [string]$Side.sheetName } | Select-Object -First 1)
         if ($sheet.Count -eq 0 -or [string](Get-DataProperty $sheet[0] 'status' '') -ne 'ok') { return $null }
         $pageCount = Get-IntDataProperty $sheet[0] 'pageCount' 0
         if ($pageCount -le 0) { return $null }
         $directory = Get-RenderRasterSheetDir $Language ([string]$Side.workbookId) ([string]$Side.snapshotId) ([string]$Side.versionId) ([string]$Side.sheetName)
-        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { return $null }
+        if (-not (Test-Path -LiteralPath (ConvertTo-Win32ExtendedPath $directory) -PathType Container)) { return $null }
         return [pscustomobject][ordered]@{ directory = $directory; pageCount = $pageCount }
     } catch { return $null }
 }
@@ -16990,6 +16942,7 @@ function Invoke-PackChangeReportImages([string]$Language, $Targets, [string]$Wor
                 $afterCache = $(if ($plan.afterPdf) { Get-PackChangeReportRasterCache $Language $plan.after } else { $null })
                 $item = [ordered]@{
                     id = $itemId; beforePdf = [string]$plan.beforePdf; afterPdf = [string]$plan.afterPdf
+                    rasterKey = [string](Get-VisualHashProfile).rasterKey
                     beforeRasterDirectory = $(if ($null -ne $beforeCache) { [string]$beforeCache.directory } else { '' })
                     afterRasterDirectory = $(if ($null -ne $afterCache) { [string]$afterCache.directory } else { '' })
                     beforePageCount = $(if ($null -ne $beforeCache) { [int]$beforeCache.pageCount } else { 0 })
@@ -17350,10 +17303,6 @@ function Invoke-FinalBuildTransaction([string]$Language, [string]$Category, [str
         $composePages = @{}
         foreach ($v in $targets) { $composePages[$v] = @(Copy-FinalBuildInputPdfs $Language $snapshots[$v] (Join-Path $inputCopyDir $v)) }
 
-        $composerJar = Join-Path $Script:AppRoot 'lib\pdfbox\ReportPdfComposer.jar'
-        $pdfboxJar = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
-        if (-not (Test-Path -LiteralPath $composerJar)) { throw 'ReportPdfComposer.jar がありません。' }
-        if (-not (Test-Path -LiteralPath $pdfboxJar)) { throw 'pdfbox-app.jar がありません。' }
 
         $txId = New-RbId
         $journal = [ordered]@{
@@ -17396,7 +17345,7 @@ function Invoke-FinalBuildTransaction([string]$Language, [string]$Category, [str
                 if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
                 Set-NoteProperty $t 'tempPath' $tmp
                 $snap = $snapshots[$v]
-                $manifest = [ordered]@{ schemaVersion=3; language=$Language; category=$cat; volume=$v; projectId=[string]$snap.projectId; inputFingerprint=[string]$snap.fingerprint; outputPdf=$tmp; createdAt=New-NowIso; document=$snap.document; pageNumber=[ordered]@{font='Arial';fontSize=8;bottomPt=18;format='hyphenated';countHidden=$true}; physicalPages=$snap.physicalPages; pages=$snap.manifestPages }
+                $manifest = [ordered]@{ schemaVersion=3; language=$Language; category=$cat; volume=$v; projectId=[string]$snap.projectId; inputFingerprint=[string]$snap.fingerprint; outputPdf=$tmp; createdAt=New-NowIso; document=$snap.document; pageNumber=[ordered]@{font='Helvetica';fontSize=8;bottomPt=18;format='hyphenated';countHidden=$true}; physicalPages=$snap.physicalPages; pages=$snap.manifestPages }
                 $manifestPath = Join-Path ([IO.Path]::GetTempPath()) ("ReportBinder_final_{0}_{1}_{2}.json" -f $v, $cat, $txId)
                 # 保存する manifest は元の変換PDFを指したまま。組版には写しを指す manifest を渡す。
                 $composeManifest = [ordered]@{}
@@ -17404,12 +17353,7 @@ function Invoke-FinalBuildTransaction([string]$Language, [string]$Category, [str
                 $composeManifest['pages'] = @($composePages[$v])
                 try {
                     Write-JsonFile $manifestPath $composeManifest
-                    $java = Resolve-JavaExe
-                    $run = Invoke-NativeCapture $java @('-cp', "$composerJar;$pdfboxJar", 'ReportPdfComposer', '--manifest', $manifestPath) $Script:FinalComposeTimeoutSeconds
-                    $exit = [int]$run.exitCode
-                    $text = [string]$run.text
-                    if ($run.timedOut) { throw ('PDFの結合が{0}分以内に終わりませんでした。出力先がネットワーク上のフォルダーの場合は、いったんPC内のフォルダーに出力してみてください。' -f [int]($Script:FinalComposeTimeoutSeconds / 60)) }
-                    if ($exit -ne 0) { throw "PDFBox組版に失敗しました。exit=$exit`n$text" }
+                    [void](Invoke-PdfEngine @('compose','--manifest',$manifestPath) $Script:FinalComposeTimeoutSeconds)
                 } finally {
                     if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue }
                 }
@@ -17687,12 +17631,12 @@ function Get-ContentPdfSheetIndex([string]$Language, [string]$WorkbookId, [strin
         [void]$Script:ContentPdfSheetIndexCache.Remove($cacheKey)
         return @{}
     }
-    $stamp = [IO.Directory]::GetLastWriteTimeUtc($dir).Ticks
+    $stamp = [IO.Directory]::GetLastWriteTimeUtc((ConvertTo-Win32ExtendedPath $dir)).Ticks
     $root = [IO.Path]::GetFullPath($workspace)
     if (-not $root.EndsWith([IO.Path]::DirectorySeparatorChar)) { $root += [IO.Path]::DirectorySeparatorChar }
     $index = @{}
-    foreach ($file in @(Get-ChildItem -LiteralPath $dir -File -Filter '*.pdf' -ErrorAction SilentlyContinue)) {
-        $full = [IO.Path]::GetFullPath($file.FullName)
+    foreach ($file in @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetFiles('*.pdf'))) {
+        $full = [IO.Path]::GetFullPath((Join-Path $dir $file.Name))
         if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { continue }
         $key = ([string]$file.BaseName).ToLowerInvariant()
         if (-not $index.ContainsKey($key) -and (Test-FileExistsCompat $full)) { $index[$key] = $full }
@@ -17904,8 +17848,8 @@ function Get-StoredComparison(
     $versions = if (-not [string]::IsNullOrWhiteSpace($ToVersionId)) { @($ToVersionId) } else { @(Get-RenderVersionIds $Language $WorkbookId $ToSnapshotId) }
     foreach ($ver in $versions) {
         $dir = Join-Path (Get-RenderRecordDir $Language $WorkbookId $ToSnapshotId ([string]$ver)) 'comparisons'
-        if (-not (Test-Path -LiteralPath $dir)) { continue }
-        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+        if (-not (Test-DirectoryExistsCompat $dir)) { continue }
+        foreach ($f in @([IO.DirectoryInfo]::new((ConvertTo-Win32ExtendedPath $dir)).GetFiles('*.json') | Sort-Object LastWriteTimeUtc -Descending)) {
             try {
                 $candidate = Read-JsonFile $f.FullName $null
                 if ($null -eq $candidate) { continue }
@@ -17939,7 +17883,7 @@ function Serve-HistoryContentPdf($Context, [string]$Language, [string]$WorkbookI
     if (-not [string]::IsNullOrWhiteSpace($safeSnapshotId)) {
         # renders配下を毎回列挙せず、指定された版ディレクトリを直接確認する。
         $renderRecordDir = Get-RenderRecordDir $Language $safeWorkbookId $safeSnapshotId $safeVersionId
-        if (-not (Test-Path -LiteralPath $renderRecordDir -PathType Container)) {
+        if (-not (Test-DirectoryExistsCompat $renderRecordDir)) {
             throw '指定したPDF世代は、この履歴版に属していません。'
         }
     }
@@ -18113,7 +18057,7 @@ function Save-HistoricalSnapshotComparison([string]$Language, [string]$WorkbookI
     $currentSnapshotId = [string]$Comparison.currentSnapshotId
     $currentVersionId = [string]$Comparison.currentVersionId
     $dir = Join-Path (Get-RenderRecordDir $Language $WorkbookId $currentSnapshotId $currentVersionId) 'comparisons'
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [void][IO.Directory]::CreateDirectory((ConvertTo-Win32ExtendedPath $dir))
     $key = (Get-Sha256Text ("history|{0}|{1}|{2}|{3}" -f $Comparison.baselineSnapshotId, $Comparison.baselineVersionId, $currentSnapshotId, $currentVersionId)).Substring(7, 16)
     $path = Join-Path $dir ("hcmp-{0}.json" -f $key)
     Write-JsonFile $path $Comparison
@@ -18294,7 +18238,7 @@ function Get-DiffReviewStateForContext([string]$Language, $Context) {
     }
     if (-not [bool]$Context.available) { return $empty }
     $path = Get-DiffReviewStatePath $Language $Context
-    if (-not (Test-Path -LiteralPath $path)) { return $empty }
+    if (-not (Test-FileExistsCompat $path)) { return $empty }
     try { $saved = Read-JsonFile $path $null } catch { return $empty }
     if ($null -eq $saved -or (Get-IntDataProperty $saved 'algorithmVersion' 0) -ne $Script:DiffDetailAlgorithmVersion) { return $empty }
     foreach ($field in @('workbookId','scope','baselineSnapshotId','baselineVersionId','currentSnapshotId','currentVersionId')) {
@@ -18335,8 +18279,6 @@ function Set-DiffReviewState([string]$Language, $Body) {
     $review.reviewedAt = New-NowIso
     $review.reviewedBy = [string]$env:USERNAME
     $path = Get-DiffReviewStatePath $Language $context
-    $parent = Split-Path -Parent $path
-    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
     Write-JsonFile $path $review
     $cachePath = Get-LocalDiffDetailCachePath $Language $workbookId ([string]$context.baselineSnapshotId) ([string]$context.currentSnapshotId) ([string]$context.baselineVersionId) ([string]$context.currentVersionId) ([string]$context.scope)
     $cacheKey = ([IO.Path]::GetFullPath($cachePath)).ToLowerInvariant()
@@ -18355,14 +18297,16 @@ function Get-DiffGenerationLockPath([string]$Language, $Context) {
 function Get-DiffDetailCacheDir($Context) {
     $record = Get-RenderRecordDir (Get-EffectiveLanguage) ([string]$Context.workbookId) ([string]$Context.currentSnapshotId) ([string]$Context.currentVersionId)
     $baseline = Assert-SafeStorageSegment ([string]$Context.baselineSnapshotId) 'baselineSnapshotId'
-    $cacheKey = (Get-Sha256Text ("{0}|{1}|{2}|{3}" -f [string]$Context.scope, $baseline, [string]$Context.baselineVersionId, $Script:DiffDetailAlgorithmVersion)).Substring(7, 16)
+    $rasterKey = [string](Get-VisualHashProfile).rasterKey
+    $cacheKey = (Get-Sha256Text ("{0}|{1}|{2}|{3}|{4}" -f [string]$Context.scope, $baseline, [string]$Context.baselineVersionId, $Script:DiffDetailAlgorithmVersion, $rasterKey)).Substring(7, 16)
     return (Join-Path $record (Join-Path 'comparisons' ("d{0}" -f $cacheKey)))
 }
 
 function Get-DiffDetailCacheDirForLanguage([string]$Language, $Context) {
     $record = Get-RenderRecordDir $Language ([string]$Context.workbookId) ([string]$Context.currentSnapshotId) ([string]$Context.currentVersionId)
     $baseline = Assert-SafeStorageSegment ([string]$Context.baselineSnapshotId) 'baselineSnapshotId'
-    $cacheKey = (Get-Sha256Text ("{0}|{1}|{2}|{3}" -f [string]$Context.scope, $baseline, [string]$Context.baselineVersionId, $Script:DiffDetailAlgorithmVersion)).Substring(7, 16)
+    $rasterKey = [string](Get-VisualHashProfile).rasterKey
+    $cacheKey = (Get-Sha256Text ("{0}|{1}|{2}|{3}|{4}" -f [string]$Context.scope, $baseline, [string]$Context.baselineVersionId, $Script:DiffDetailAlgorithmVersion, $rasterKey)).Substring(7, 16)
     return (Join-Path $record (Join-Path 'comparisons' ("d{0}" -f $cacheKey)))
 }
 
@@ -18613,7 +18557,7 @@ function Get-LocalDiffDetailCache([string]$Language, [string]$WorkbookId, [strin
     $path = Get-LocalDiffDetailCachePath $Language $WorkbookId ([string]$identity.baselineSnapshotId) ([string]$identity.currentSnapshotId) ([string]$identity.baselineVersionId) ([string]$identity.currentVersionId) ([string]$identity.scope)
     $cacheKey = ([IO.Path]::GetFullPath($path)).ToLowerInvariant()
     $detail = $Script:DiffDetailResponseCache[$cacheKey]
-    if ($null -eq $detail -and (Test-Path -LiteralPath $path)) {
+    if ($null -eq $detail -and (Test-FileExistsCompat $path)) {
         try { $detail = Read-JsonFile $path $null } catch { $detail = $null }
         if ($null -ne $detail) { $Script:DiffDetailResponseCache[$cacheKey] = $detail }
     }
@@ -18800,10 +18744,10 @@ function Start-DiffDetailJob(
             throw '指定したシートは比較対象に含まれていません。'
         }
         $cacheDir = Get-DiffDetailCacheDirForLanguage $Language $context
-        if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+        [void][IO.Directory]::CreateDirectory((ConvertTo-Win32ExtendedPath $cacheDir))
         $detailPath = Join-Path $cacheDir 'diff-detail.json'
         $existing = $null
-        if (Test-Path -LiteralPath $detailPath) { try { $existing = Read-JsonFile $detailPath $null } catch { } }
+        if (Test-FileExistsCompat $detailPath) { try { $existing = Read-JsonFile $detailPath $null } catch { } }
         if (Test-DiffDetailMatchesContext $existing $context) {
             if ([string]::IsNullOrWhiteSpace($safeSheetKey) -and [string](Get-DataProperty $existing 'status' '') -eq 'ready') {
                 return [pscustomobject][ordered]@{ ok = $true; jobId = ''; status = 'completed'; percent = 100; message = '差分詳細は作成済みです。'; detailReady = $true }
@@ -18816,7 +18760,7 @@ function Start-DiffDetailJob(
             }
         }
         $pointerPath = Join-Path $cacheDir 'diff-job.json'
-        if (Test-Path -LiteralPath $pointerPath) {
+        if (Test-FileExistsCompat $pointerPath) {
             try {
                 $pointer = Read-JsonFile $pointerPath $null
                 $activeId = [string](Get-DataProperty $pointer 'jobId' '')
@@ -18913,10 +18857,12 @@ function Invoke-DiffDetailJobCore($Job) {
         }
         $expectedCache = [IO.Path]::GetFullPath((Get-DiffDetailCacheDirForLanguage $language $context))
         if ($expectedCache -ne $cacheDir) { throw '差分キャッシュの保存先が不正です。' }
-        if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+        [void][IO.Directory]::CreateDirectory((ConvertTo-Win32ExtendedPath $cacheDir))
         # 全体再試行でも既存詳細を読み込み、failedになった変更なしシートを保持する。
         # 読み込んだ内容は直後のTest-DiffDetailMatchesContextで比較対象との完全一致を検証する。
-        if (Test-Path -LiteralPath $detailPath) {
+        if ($detailPath.Length -ge 240) {
+            $detail = Read-JsonFile $detailPath $null
+        } elseif (Test-Path -LiteralPath $detailPath) {
             $detail = Read-JsonFile $detailPath $null
         }
         if (-not (Test-DiffDetailMatchesContext $detail $context)) {
@@ -18954,8 +18900,7 @@ function Invoke-DiffDetailJobCore($Job) {
         $status.total = $workIndexes.Count; $status.currentWorkbookName = [string]$context.workbookName
         Write-RenderJobStatus $statusPath $status
 
-        # 変更シートごとに Java/PDFBox を2回起動していた旧経路を避ける。
-        # 全シートの新旧PDFを1つのJVMへ渡し、最大4並列でラスタライズしてから一括解析する。
+        # 全シートの新旧PDFをWinRTへ渡し、最大4並列でラスタライズしてから一括解析する。
         $batchRequest = @()
         $batchIdByIndex = @{}
         $batchPreparationErrors = @{}
@@ -18975,14 +18920,15 @@ function Invoke-DiffDetailJobCore($Job) {
                 if ($missing) { throw '同一レンダリング世代のcontent PDFが見つかりません。' }
                 if ($kind -eq 'unknown' -and [string]::IsNullOrWhiteSpace($beforePdf) -and [string]::IsNullOrWhiteSpace($afterPdf)) { throw '比較元・比較先のPDFを確認できません。' }
                 $sheetDir = Join-Path $cacheDir (Join-Path 'p' ([string]$sheet.sheetKey))
-                if (Test-Path -LiteralPath $sheetDir) { Remove-Item -LiteralPath $sheetDir -Recurse -Force -ErrorAction SilentlyContinue }
-                New-Item -ItemType Directory -Path $sheetDir -Force | Out-Null
+                if (Test-DirectoryExistsCompat $sheetDir) { [IO.Directory]::Delete((ConvertTo-Win32ExtendedPath $sheetDir), $true) }
+                [void][IO.Directory]::CreateDirectory((ConvertTo-Win32ExtendedPath $sheetDir))
                 $batchId = 'i' + $position.ToString('0000')
                 $batchIdByIndex[[string]$i] = $batchId
                 $batchRequest += [ordered]@{
                     id = $batchId
                     beforePdf = $beforePdf
                     afterPdf = $afterPdf
+                    rasterKey = [string](Get-VisualHashProfile).rasterKey
                     beforeRasterDirectory = $(if ($kind -ne 'added') {
                         Get-RenderRasterSheetDir $language $workbookId ([string]$context.baselineSnapshotId) ([string]$context.baselineVersionId) $beforeName
                     } else { '' })
@@ -19160,7 +19106,7 @@ function Serve-DiffPage($Context, [string]$Language, [string]$WorkbookId, [strin
     $safeSheetKey = Assert-SafeStorageSegment $SheetKey 'sheetKey'
     $cacheDir = Get-DiffDetailCacheDirForLanguage $Language $diffContext
     $detailPath = Join-Path $cacheDir 'diff-detail.json'
-    if (-not (Test-Path -LiteralPath $detailPath)) { throw '差分詳細はまだ作成されていません。' }
+    if (-not (Test-FileExistsCompat $detailPath)) { throw '差分詳細はまだ作成されていません。' }
     $detail = Read-JsonFile $detailPath $null
     if (-not (Test-DiffDetailMatchesContext $detail $diffContext)) {
         throw '差分詳細の比較対象が一致しません。差分詳細を再作成してください。'
@@ -19191,18 +19137,18 @@ function Serve-DiffPage($Context, [string]$Language, [string]$WorkbookId, [strin
             $rasterDir = Get-RenderRasterSheetDir $Language ([string]$diffContext.workbookId) ([string]$diffContext.currentSnapshotId) ([string]$diffContext.currentVersionId) $sheetName
         }
         $root = [IO.Path]::GetFullPath($rasterDir)
-        $full = [IO.Path]::GetFullPath((Join-Path $root ('page-{0:0000}.png' -f $pageNumber)))
+        $full = [IO.Path]::GetFullPath([IO.Path]::Combine($root, ('page-{0:0000}.png' -f $pageNumber)))
     } else {
         if ($fileName -notmatch '^[A-Za-z0-9._-]+\.png$' -or $fileName -eq 'render.png') { throw '差分画像がありません。' }
         $root = [IO.Path]::GetFullPath($cacheDir)
         $full = [IO.Path]::GetFullPath((Join-Path $cacheDir (Join-Path 'p' (Join-Path $safeSheetKey $fileName))))
     }
     if (-not $root.EndsWith([IO.Path]::DirectorySeparatorChar)) { $root += [IO.Path]::DirectorySeparatorChar }
-    if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $full)) {
+    if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-FileExistsCompat $full)) {
         throw '差分画像が見つかりません。'
     }
     # URLには比較元・比較先・アルゴリズム版が含まれるため、元ラスタを直接返す場合もimmutableでよい。
-    Write-BytesResponse $Context 200 ([IO.File]::ReadAllBytes($full)) 'image/png' $false 'private, max-age=31536000, immutable'
+    Write-FileResponse $Context 200 $full 'image/png' $false 'private, max-age=31536000, immutable'
 }
 
 function Get-WorkbookChangeSummary([string]$Language, [string]$WorkbookId, $Workbook = $null) {

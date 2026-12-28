@@ -28,22 +28,16 @@ function Write-SelfcheckTrace([string]$Stage) {
 function Assert-AdapterTest([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
-# 行数を10刻みで総当たりすると、そのたびにPDFBoxのJVMを起動することになり、
-# 目的のページ数に届くまで6〜7回、最悪23回まで伸びる。JVM起動が遅いマシンでは
-# ここだけで数十秒かかる。1ページあたりの行数を1回測ってから必要な行数を計算し、
-# 通常2回で決める。フォント寸法は決め打ちせず実測するので、PDFBoxの版が変わって
-# 行送りが変わっても追随する。
+# Measure fixture pagination before choosing the line count.
 $Script:FixtureLinesPerPage = 0
 function New-TestPresentationPdf([string]$Path, [int]$ExpectedPages) {
     $textPath = [IO.Path]::ChangeExtension($Path, '.txt')
-    $java = Resolve-JavaExe
-    $jar = Join-Path $Script:AppRoot 'lib\pdfbox\pdfbox-app.jar'
     $render = {
         param([int]$LineCount)
         $lines = @(1..$LineCount | ForEach-Object { "Presentation fixture line $_" })
         [IO.File]::WriteAllLines($textPath, $lines, (New-Object Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
-        $run = Invoke-NativeCapture $java @('-jar', $jar, 'TextToPDF', '-standardFont', 'Helvetica', '-fontSize', '12', $Path, $textPath)
+        $run = Invoke-NativeCapture (Get-Command python.exe).Source @('-B',(Join-Path $Script:AppRoot 'tools\final-composition-selfcheck.py'),'--fixture',$textPath,$Path)
         if ([int]$run.exitCode -ne 0) { throw "Test presentation PDF creation failed: $($run.text)" }
         return [int](Get-PdfPageCount $Path)
     }
